@@ -1,6 +1,9 @@
 from collections import deque
 from dataclasses import dataclass
 import os
+import platform
+import subprocess
+import sys
 import time
 
 import psutil
@@ -9,8 +12,8 @@ import psutil
 def format_bytes(size: int | float | None) -> str:
     if size is None:
         return "—"
-    for suffix in ("B", "KiB", "MiB", "GiB", "TiB"):
-        if size < 1024 or suffix == "TiB":
+    for suffix in ("B", "KB", "MB", "GB", "TB"):
+        if size < 1024 or suffix == "TB":
             return f"{size:.1f} {suffix}"
         size /= 1024
 
@@ -69,8 +72,9 @@ class CpuTimes:
 
 def read_cpu_times() -> CpuTimes:
     cores = psutil.cpu_times(percpu=True)
-    # Windows kernel time already includes DPC and interrupt work.
-    return CpuTimes(sum(core.user + core.system for core in cores), sum(core.idle for core in cores))
+    # Windows 内核时间已包含 DPC 与中断；macOS/POSIX 需一并计入 nice
+    busy = sum(core.user + core.system + getattr(core, "nice", 0.0) for core in cores)
+    return CpuTimes(busy, sum(core.idle for core in cores))
 
 
 def cpu_percent(previous, current) -> float | None:
@@ -113,26 +117,47 @@ class CpuAlert:
 
 
 def _cpu_name() -> str:
-    if os.name != "nt":
-        return "—"
-    import winreg
+    if sys.platform == "win32":
+        import winreg
 
-    try:
-        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as key:
-            return winreg.QueryValueEx(key, "ProcessorNameString")[0].strip()
-    except OSError:
-        return "—"
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"HARDWARE\DESCRIPTION\System\CentralProcessor\0") as key:
+                return winreg.QueryValueEx(key, "ProcessorNameString")[0].strip()
+        except OSError:
+            return "—"
+    if sys.platform == "darwin":
+        try:
+            name = subprocess.check_output(
+                ["/usr/sbin/sysctl", "-n", "machdep.cpu.brand_string"],
+                text=True, stderr=subprocess.DEVNULL, timeout=3,
+            ).strip()
+            if name:
+                return name
+        except (OSError, subprocess.SubprocessError):
+            pass
+    return platform.processor() or platform.machine() or "—"
 
 
 def _volumes() -> tuple[Volume, ...]:
     result = []
+    seen_mounts = set()
     for part in psutil.disk_partitions(all=False):
-        if "remote" in part.opts or part.mountpoint.startswith("\\\\"):
+        opts = {item.strip() for item in part.opts.split(",") if item.strip()}
+        if "remote" in opts or part.mountpoint.startswith("\\\\"):
+            continue
+        if sys.platform == "darwin":
+            # 过滤 macOS APFS 内部系统辅助卷与 App Wrapper nullfs 挂载点
+            if "dontbrowse" in opts or part.fstype in ("nullfs", "autofs", "devfs", "synthfs"):
+                continue
+            if part.mountpoint.startswith("/System/Volumes/") or part.mountpoint.startswith("/private/var/"):
+                continue
+        if part.mountpoint in seen_mounts:
             continue
         try:
             usage = psutil.disk_usage(part.mountpoint)
         except OSError:
             continue
+        seen_mounts.add(part.mountpoint)
         result.append(Volume(part.mountpoint, usage.free, usage.total))
     return tuple(result)
 

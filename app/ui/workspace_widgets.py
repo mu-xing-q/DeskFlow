@@ -72,9 +72,13 @@ class MarkdownView(QTextBrowser):
         super().__init__(parent)
         self.setOpenLinks(False)
         self.setOpenExternalLinks(False)
+        self.setProperty("role", "noteBody")
 
     def loadResource(self, _kind, _url):
         return None
+
+    def set_theme_css(self, css: str):
+        self.document().setDefaultStyleSheet(css)
 
     def render(self, text: str):
         self.document().setMarkdown(

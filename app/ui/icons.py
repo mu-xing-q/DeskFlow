@@ -30,6 +30,11 @@ def draw_icon(painter: QPainter, name: str) -> None:
         painter.drawLine(8, 8, 16, 8)
         painter.drawLine(8, 12, 16, 12)
         painter.drawLine(8, 16, 13, 16)
+    elif name == "snippets":
+        painter.drawRoundedRect(QRectF(5, 5, 14, 16), 2, 2)
+        painter.drawRoundedRect(QRectF(8.5, 2.5, 7, 4), 1.3, 1.3)
+        painter.drawLine(8.5, 11, 15.5, 11)
+        painter.drawLine(8.5, 15, 13.5, 15)
     elif name == "vault":
         painter.drawRoundedRect(QRectF(4, 10, 16, 11), 2, 2)
         painter.drawArc(QRectF(8, 3, 8, 11), 0, 180 * 16)

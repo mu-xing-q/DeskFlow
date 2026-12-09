@@ -1,3 +1,7 @@
+from pathlib import Path
+import sys
+from urllib.parse import urlsplit
+
 from PySide6.QtCore import QSignalBlocker, Qt, QTimer, QUrl, Signal
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
@@ -8,7 +12,8 @@ from PySide6.QtWidgets import (
 from app.database.workspace import WorkspaceError
 from app.modules.shortcut_targets import KINDS, validate_target, windows_open
 from app.modules.workspace_data import display_time
-from app.ui.components import button, label
+from app.ui.components import SegmentedBar, button, label
+from app.ui.delegates import LauncherRowDelegate, META_ROLE
 from app.ui.icons import icon
 from app.ui.workspace_widgets import (
     Categories, FAILED, ITEM_ID, choice, confirm, perform, row_item, set_categories,
@@ -84,10 +89,23 @@ class ShortcutEditor(QDialog):
         if kind == "folder":
             selected = QFileDialog.getExistingDirectory(self, "选择文件夹")
         else:
-            formats = {
-                "application": "可执行程序 (*.exe)", "command": "命令或脚本 (*.exe *.bat *.cmd *.ps1)",
-            }
-            selected, _ = QFileDialog.getOpenFileName(self, "选择入口", "", formats.get(kind, "所有文件 (*)"))
+            if sys.platform == "win32":
+                start_dir = ""
+                formats = {
+                    "application": "可执行程序 (*.exe)", "command": "命令或脚本 (*.exe *.bat *.cmd *.ps1)",
+                }
+            elif sys.platform == "darwin":
+                start_dir = "/Applications" if kind == "application" else ""
+                formats = {
+                    "application": "应用程序 (*.app);;所有文件 (*)",
+                    "command": "命令或脚本 (*.sh *.zsh *.bash *.command *.py *.rb *.pl);;所有文件 (*)",
+                }
+            else:
+                start_dir = ""
+                formats = {"application": "所有文件 (*)", "command": "所有文件 (*)"}
+            selected, _ = QFileDialog.getOpenFileName(
+                self, "选择入口", start_dir, formats.get(kind, "所有文件 (*)"),
+            )
         if selected:
             self.target.setText(selected)
 
@@ -96,8 +114,15 @@ class ShortcutEditor(QDialog):
         target = perform(self.status, validate_target, kind, self.target.text())
         if target is FAILED:
             return
+        title = self.title.text().strip()
+        if not title:
+            if kind == "website":
+                title = (urlsplit(target).hostname or target).removeprefix("www.")
+            else:
+                p = Path(target)
+                title = p.stem if p.suffix.casefold() in (".app", ".exe") else (p.name or target)
         result = perform(
-            self.status, self.data.save_shortcut, title=self.title.text(), kind=kind, target=target,
+            self.status, self.data.save_shortcut, title=title, kind=kind, target=target,
             arguments=self.args.toPlainText() if kind == "command" else "",
             description=self.description.text(), tags=self.tags.text(), category_id=self.category.currentData(),
             favorite=self.favorite.isChecked(), pinned=self.pinned.isChecked(), shortcut_id=self.row.get("id"),
@@ -108,8 +133,31 @@ class ShortcutEditor(QDialog):
 
 class ReorderList(QListWidget):
     reordered = Signal()
+    files_dropped = Signal(list)
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.setAcceptDrops(True)
+
+    def dragEnterEvent(self, event):
+        if event.mimeData().hasUrls() and any(url.isLocalFile() for url in event.mimeData().urls()):
+            event.acceptProposedAction()
+            return
+        super().dragEnterEvent(event)
+
+    def dragMoveEvent(self, event):
+        if event.mimeData().hasUrls() and any(url.isLocalFile() for url in event.mimeData().urls()):
+            event.acceptProposedAction()
+            return
+        super().dragMoveEvent(event)
 
     def dropEvent(self, event):
+        if event.mimeData().hasUrls():
+            local = [url.toLocalFile() for url in event.mimeData().urls() if url.isLocalFile()]
+            if local:
+                event.acceptProposedAction()
+                self.files_dropped.emit(local)
+                return
         super().dropEvent(event)
         if event.isAccepted():
             self.reordered.emit()
@@ -125,31 +173,42 @@ class LauncherPage(QWidget):
         self.icons = {}
         body = QVBoxLayout(self)
         body.setContentsMargins(0, 0, 0, 0)
+        body.setSpacing(12)
         top = QHBoxLayout()
-        self.search = QLineEdit(placeholderText="搜索名称、标签或路径")
-        self.search.setClearButtonEnabled(True)
-        top.addWidget(self.search, 1)
-        self.mode = choice((("全部", "all"), ("收藏", "favorite"), ("最近访问", "recent")))
-        top.addWidget(self.mode)
-        self.category = choice((("全部分组", None),))
+        top.setSpacing(8)
+        self.mode = choice((("全部", "all"), ("收藏", "favorite"), ("最近访问", "recent")), self)
+        self.mode.hide()
+        self.mode_bar = SegmentedBar(("全部", "收藏", "最近访问"), self)
+        self.mode_bar.changed.connect(self.mode.setCurrentIndex)
+        top.addWidget(self.mode_bar)
+        self.category = choice((("全部分组", None),), self)
+        self.category.setMinimumWidth(112)
         top.addWidget(self.category)
-        body.addLayout(top)
-        actions = QHBoxLayout()
-        manage = button("管理分组", "secondary", self)
+        manage = button("管理分组", "ghost", self)
         manage.clicked.connect(self.manage)
-        actions.addWidget(manage)
-        actions.addStretch()
+        top.addWidget(manage)
+        top.addStretch()
         self.status = label("", "muted", wrap=True)
-        actions.addWidget(self.status)
-        add = button("新建快捷入口", "primary", self)
+        top.addWidget(self.status)
+        add = button("＋ 新建入口", "primary", self)
         add.clicked.connect(lambda: self.edit(None))
-        actions.addWidget(add)
-        body.addLayout(actions)
+        top.addWidget(add)
+        body.addLayout(top)
+
+        self.search = QLineEdit(placeholderText="搜索名称、标签、网址或路径…")
+        self.search.setClearButtonEnabled(True)
+        body.addWidget(self.search)
 
         self.list = ReorderList(self)
-        self.list.setMinimumHeight(275)
-        self.list.setSpacing(4)
+        self.list.setProperty("role", "cardList")
+        self.list.setMouseTracking(True)
+        self.list.setVerticalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        self.list.setMinimumHeight(285)
+        self.list.setSpacing(1)
+        self.delegate = LauncherRowDelegate(self.list)
+        self.list.setItemDelegate(self.delegate)
         self.list.reordered.connect(lambda: QTimer.singleShot(0, self.reorder))
+        self.list.files_dropped.connect(self._import_dropped)
         self.list.itemDoubleClicked.connect(lambda *_: self.open_entry(self.selected()))
         self.list.currentItemChanged.connect(self.update_actions)
         body.addWidget(self.list, 1)
@@ -171,16 +230,22 @@ class LauncherPage(QWidget):
         self.debounce = QTimer(self, interval=200, singleShot=True)
         self.debounce.timeout.connect(self.refresh)
         self.search.textChanged.connect(lambda: self.debounce.start())
-        self.mode.currentIndexChanged.connect(self.refresh)
+        self.mode.currentIndexChanged.connect(self._on_mode_changed)
         self.category.currentIndexChanged.connect(self.refresh)
         self.update_actions()
 
+    def _on_mode_changed(self, index: int):
+        self.mode_bar.set_index(index)
+        self.refresh()
+
     def set_theme(self, theme):
+        self.delegate.theme = theme
         mapping = {"website": "launcher", "application": "monitor", "file": "notes", "folder": "launcher", "command": "processes"}
         self.icons = {key: icon(symbol, theme.accent, 19) for key, symbol in mapping.items()}
         for index in range(self.list.count()):
             item = self.list.item(index)
             item.setIcon(self.icons[self.rows[item.data(ITEM_ID)]["kind"]])
+        self.list.viewport().update()
 
     def refresh(self):
         cats = perform(self.status, self.data.categories, "launcher")
@@ -204,6 +269,16 @@ class LauncherPage(QWidget):
                 flags = ("置顶 · " if row["pinned"] else "") + ("收藏 · " if row["favorite"] else "")
                 text = f"{flags}{row['title']}\n" + "  ·  ".join(filter(None, facts))
                 item = row_item(text, row["id"], self.icons.get(row["kind"]))
+                item.setData(META_ROLE, {
+                    "title": row["title"],
+                    "kind": row["kind"],
+                    "kind_label": KINDS[row["kind"]],
+                    "category": row["category"] or "",
+                    "tags": row["tags"] or "",
+                    "target": row["target"] or "",
+                    "favorite": bool(row["favorite"]),
+                    "pinned": bool(row["pinned"]),
+                })
                 item.setToolTip("\n".join(filter(None, (row["target"], row["description"]))))
                 self.list.addItem(item)
                 if current and current["id"] == row["id"]:
@@ -213,8 +288,11 @@ class LauncherPage(QWidget):
             QAbstractItemView.DragDropMode.InternalMove if sortable else QAbstractItemView.DragDropMode.NoDragDrop
         )
         self.list.setDragDropOverwriteMode(False)
-        self.hint.setText("可拖动排序，置顶入口始终排在前面。" if sortable and rows else "")
-        self.status.setText(f"{len(rows)} 个入口" if rows else "没有匹配的快捷入口")
+        self.hint.setText(
+            "小技巧：可直接把 App、文件或文件夹拖进这里快速添加  ·  双击打开  ·  拖动排序"
+            if sortable else "小技巧：可直接把 App、文件或文件夹拖进这里快速添加  ·  双击打开"
+        )
+        self.status.setText(f"{len(rows)} 个入口" if rows else "还没有入口，点右上角新建或直接拖入文件")
         self.update_actions()
 
     def selected(self):
@@ -244,6 +322,40 @@ class LauncherPage(QWidget):
         if dialog.changed:
             self.refresh()
             self.changed.emit()
+
+    def _import_dropped(self, file_paths: list[str]):
+        added = 0
+        for raw in file_paths:
+            path = Path(raw)
+            suffix = path.suffix.casefold()
+            if (sys.platform == "darwin" and suffix == ".app" and path.is_dir()) or (
+                sys.platform == "win32" and suffix == ".exe" and path.is_file()
+            ):
+                kind = "application"
+                title = path.stem
+            elif path.is_dir():
+                kind = "folder"
+                title = path.name or str(path)
+            else:
+                kind = "file"
+                title = path.name
+            try:
+                validated = validate_target(kind, str(path))
+            except WorkspaceError:
+                continue
+            done = perform(
+                self.status, self.data.save_shortcut,
+                title=title, kind=kind, target=validated, arguments="",
+                description="", tags="", category_id=None, favorite=False, pinned=False,
+            )
+            if done is not FAILED:
+                added += 1
+        if added:
+            self.refresh()
+            self.status.setText(f"已拖入添加 {added} 个快捷入口")
+            self.changed.emit()
+        else:
+            self.status.setText("未添加有效入口（脚本文件请通过「新建入口」确认后添加）。")
 
     def reorder(self):
         identifiers = [self.list.item(index).data(ITEM_ID) for index in range(self.list.count())]

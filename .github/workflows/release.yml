@@ -1,0 +1,99 @@
+name: Build and Release DeskFlow
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "可选：手动发布的目标标签（例如 v0.6.0）"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    name: Build Windows x64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-build.txt
+      - name: Verify syntax and core tests
+        run: |
+          python -m compileall -q app tests scripts main.py
+          python -m unittest tests/test_vault.py tests/test_workspace_stage3.py -v
+      - name: Package DeskFlow.exe
+        run: python scripts/package_windows.py
+      - name: Archive Windows bundle
+        shell: pwsh
+        run: |
+          $tag = if ("${{ github.event.inputs.tag }}" -ne "") { "${{ github.event.inputs.tag }}" } else { "${{ github.ref_name }}" }
+          $out = "DeskFlow-$tag-Windows-x64.zip"
+          Compress-Archive -Path "dist/DeskFlow" -DestinationPath $out -Force
+          echo "ASSET=$out" >> $env:GITHUB_ENV
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deskflow-windows-x64
+          path: ${{ env.ASSET }}
+
+  build-macos:
+    name: Build macOS arm64
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Install build dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install -r requirements-build.txt
+      - name: Verify syntax and core tests
+        run: |
+          python -m compileall -q app tests scripts main.py
+          python -m unittest tests/test_vault.py tests/test_workspace_stage3.py -v
+      - name: Package DeskFlow.app
+        run: python scripts/package_macos.py
+      - name: Archive macOS bundle
+        run: |
+          TAG="${{ github.event.inputs.tag }}"
+          if [ -z "$TAG" ]; then TAG="${{ github.ref_name }}"; fi
+          OUT="DeskFlow-${TAG}-macOS-arm64.zip"
+          /usr/bin/ditto -c -k --sequesterRsrc --keepParent dist/DeskFlow.app "$OUT"
+          echo "ASSET=$OUT" >> "$GITHUB_ENV"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deskflow-macos-arm64
+          path: ${{ env.ASSET }}
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [build-windows, build-macos]
+    if: startsWith(github.ref, 'refs/tags/v') || github.event.inputs.tag != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Upload assets to GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${{ github.event.inputs.tag }}"
+          if [ -z "$TAG" ]; then TAG="${{ github.ref_name }}"; fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/*.zip --clobber
+          else
+            gh release create "$TAG" release-assets/*.zip --title "DeskFlow $TAG" --generate-notes
+          fi

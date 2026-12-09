@@ -1,18 +1,21 @@
 from datetime import datetime
 from math import cos, pi, sin
+import sys
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QPainter, QPen
+from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import QFrame, QGridLayout, QHBoxLayout, QLabel, QVBoxLayout, QWidget
 
 from app.core.settings import PAGES
 from app.modules.metrics import format_bytes
 from app.ui.components import button, card, label
 from app.ui.icons import icon, rounded_pen
-from app.ui.theme import Theme
+from app.ui.skin_art import paint_hero_scene
+from app.ui.theme import LIGHT, Theme
 
 
-METRICS = (("cpu", "CPU 使用率"), ("memory", "内存使用率"), ("disk", "C 盘可用空间"))
+_DISK_LABEL = "C 盘可用空间" if sys.platform == "win32" else "系统盘可用空间"
+METRICS = (("cpu", "CPU 使用率"), ("memory", "内存使用率"), ("disk", _DISK_LABEL))
 LINKS = (
     ("notes", "整理备忘录与待办"),
     ("launcher", "集中管理网站与本地入口"),
@@ -25,36 +28,80 @@ class ClockDecoration(QWidget):
     def __init__(self, parent):
         super().__init__(parent)
         self.color = QColor()
+        self.theme: Theme = LIGHT
         self.minute = -1
         self.hour = -1
+        self._hero_cache: QPixmap | None = None
+        self._hero_cache_key: tuple | None = None
         self.setFixedWidth(270)
         self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
 
     def set_time(self, now: datetime) -> None:
         if (now.hour, now.minute) != (self.hour, self.minute):
             self.hour, self.minute = now.hour, now.minute
-            self.update()
+            # 卡通主题显示静态全景插画，无需随分钟重绘
+            if self.theme.hero_art not in ("mushroom", "sponge"):
+                self.update()
+
+    def apply_theme(self, theme: Theme) -> None:
+        self.theme = theme
+        self.color = QColor(theme.art)
+        self._hero_cache = None
+        self._hero_cache_key = None
+        # 卡通主题展宽为全景插画舞台
+        self.setFixedWidth(346 if theme.hero_art in ("mushroom", "sponge") else 260)
+        self.update()
 
     def paintEvent(self, event):
+        if self.theme.hero_art in ("mushroom", "sponge"):
+            w, h = self.width(), self.height()
+            if w <= 0 or h <= 0:
+                return
+            dpr = max(1.0, self.devicePixelRatioF())
+            key = (w, h, round(dpr, 2), self.theme.key, self.theme.is_dark)
+            if self._hero_cache is None or self._hero_cache_key != key:
+                pix = QPixmap(int(round(w * dpr)), int(round(h * dpr)))
+                pix.setDevicePixelRatio(dpr)
+                pix.fill(Qt.GlobalColor.transparent)
+                cache_painter = QPainter(pix)
+                cache_painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+                paint_hero_scene(cache_painter, w, h, self.theme)
+                cache_painter.end()
+                self._hero_cache = pix
+                self._hero_cache_key = key
+            painter = QPainter(self)
+            painter.drawPixmap(0, 0, self._hero_cache)
+            return
         painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setPen(QPen(self.color, 1.2))
-        x = self.width() - 122
+        self._paint_clock(painter)
+
+    def _paint_clock(self, painter: QPainter):
+        x = self.width() - 118
         y = self.height() / 2
-        for radius in (32, 53, 74, 95):
+        for radius in (30, 51, 72, 93):
+            c = QColor(self.color)
+            c.setAlpha(155 if radius <= 51 else 90)
+            painter.setPen(QPen(c, 1.15))
             painter.drawEllipse(QRectF(x - radius, y - radius, 2 * radius, 2 * radius))
-        painter.drawLine(x - 111, int(y), x - 54, int(y))
-        painter.drawLine(x + 54, int(y), x + 113, int(y))
-        painter.drawLine(x, int(y) - 89, x, int(y) - 54)
-        painter.drawLine(x, int(y) + 54, x, int(y) + 89)
-        painter.setPen(rounded_pen(self.color, 2))
+        axis = QColor(self.color)
+        axis.setAlpha(95)
+        painter.setPen(QPen(axis, 1.0))
+        painter.drawLine(x - 108, int(y), x - 52, int(y))
+        painter.drawLine(x + 52, int(y), x + 108, int(y))
+        painter.drawLine(x, int(y) - 86, x, int(y) - 52)
+        painter.drawLine(x, int(y) + 52, x, int(y) + 86)
+        painter.setPen(rounded_pen(QColor(self.theme.accent), 2.2))
         center = QPointF(x, y)
         for fraction, length in ((self.hour / 12 + self.minute / 720, 15), (self.minute / 60, 22)):
             angle = fraction * 2 * pi
             painter.drawLine(center, center + QPointF(sin(angle) * length, -cos(angle) * length))
+        painter.setPen(Qt.PenStyle.NoPen)
+        painter.setBrush(QColor(self.theme.accent))
+        painter.drawEllipse(QRectF(x - 2.6, y - 2.6, 5.2, 5.2))
         painter.setBrush(self.color)
-        for dx, dy in ((-74, 0), (0, -53), (53, 0), (0, 74)):
-            painter.drawEllipse(QRectF(x + dx - 2, y + dy - 2, 4, 4))
+        for dx, dy in ((-72, 0), (0, -51), (51, 0), (0, 72)):
+            painter.drawEllipse(QRectF(x + dx - 2.1, y + dy - 2.1, 4.2, 4.2))
 
 
 class Dashboard(QWidget):
@@ -96,13 +143,13 @@ class Dashboard(QWidget):
 
         frame, summary = card(self, margin=10)
         heading = QHBoxLayout()
-        heading.addWidget(label("CPU 占用前五", "cardTitle"))
+        heading.addWidget(label("最占性能的软件", "cardTitle"))
         heading.addStretch()
-        open_processes = button("进程管理", "secondary", frame)
+        open_processes = button("查看软件", "secondary", frame)
         open_processes.clicked.connect(lambda: self.navigate.emit("processes"))
         heading.addWidget(open_processes)
         summary.addLayout(heading)
-        self.top_processes = label("等待连续两次进程采样…", "muted", wrap=True)
+        self.top_processes = label("正在统计运行中的软件…", "muted", wrap=True)
         summary.addWidget(self.top_processes)
         body.addWidget(frame)
         body.addLayout(self._build_workspace())
@@ -198,16 +245,18 @@ class Dashboard(QWidget):
 
     def _make_clock(self) -> QFrame:
         hero = QFrame(self, objectName="Hero")
-        hero.setMinimumHeight(145)
+        hero.setMinimumHeight(148)
         layout = QHBoxLayout(hero)
-        layout.setContentsMargins(25, 10, 7, 10)
+        layout.setContentsMargins(28, 12, 10, 12)
         text = QVBoxLayout()
-        text.setSpacing(0)
+        text.setSpacing(2)
         text.addStretch()
         self.date = label("", "date")
         text.addWidget(self.date)
         self.time = label("", "time")
         text.addWidget(self.time)
+        self.greeting = label("", "greeting")
+        text.addWidget(self.greeting)
         text.addStretch()
         layout.addLayout(text, 1)
         self.decoration = ClockDecoration(hero)
@@ -247,9 +296,15 @@ class Dashboard(QWidget):
         if sample is not None:
             cpu = f"{sample.cpu:.1f}%" if sample.cpu is not None else "采样中"
             memory = f"{sample.memory:.1f}%"
-            volume = next(
-                (item for item in sample.volumes if item.mount[:2].casefold() == "c:"), None
-            )
+            if sys.platform == "win32":
+                volume = next(
+                    (item for item in sample.volumes if item.mount[:2].casefold() == "c:"), None
+                )
+            else:
+                volume = next(
+                    (item for item in sample.volumes if item.mount == "/"),
+                    sample.volumes[0] if sample.volumes else None,
+                )
             if volume is not None:
                 disk = format_bytes(volume.free)
         for key, text in (("cpu", cpu), ("memory", memory), ("disk", disk)):
@@ -272,5 +327,5 @@ class Dashboard(QWidget):
         arrow = icon("arrow", theme.muted, 17)
         for _action, arrow_label in self.link_buttons:
             arrow_label.setPixmap(arrow.pixmap(QSize(17, 17), arrow_label.devicePixelRatioF()))
-        self.decoration.color = QColor(theme.art)
-        self.decoration.update()
+        self.decoration.apply_theme(theme)
+        self.greeting.setText(theme.greeting)

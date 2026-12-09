@@ -52,6 +52,7 @@ class MasterDialog(QDialog):
         "restore": (("current", "备份的主密码"),),
         "pin_setup": (("current", "保险库主密码"), ("pin", "四位本机 PIN"), ("pin_check", "确认 PIN")),
         "pin_unlock": (("pin", "本机 PIN"),),
+        "bio_setup": (("current", "保险库主密码"),),
     }
 
     def __init__(self, parent, operation):
@@ -61,23 +62,27 @@ class MasterDialog(QDialog):
             "initialize": "设置保险库主密码", "unlock": "解锁保险库",
             "rotate": "修改主密码", "restore": "验证加密备份",
             "pin_setup": "设置本机 PIN", "pin_unlock": "使用本机 PIN",
+            "bio_setup": "开启 Touch ID 指纹解锁",
         }[operation])
         self.setMinimumWidth(380)
         body = QVBoxLayout(self)
         if operation == "initialize":
-            body.addWidget(label("主密码至少 12 个字符。遗忘后，当前加密内容可能无法恢复。", "muted", wrap=True))
+            body.addWidget(label("主密码至少 4 位（支持数字、字母或符号，最多 64 位）。请妥善记住，忘记后加密内容无法找回。", "muted", wrap=True))
         elif operation == "rotate":
             body.addWidget(label(
-                "新主密码需要 12–256 个字符。日常可另设四位本机 PIN。",
+                "新主密码至少 4 位（最多 64 位），日常也可配合 4 位 PIN 或 Mac 指纹快速解锁。",
                 "muted", wrap=True,
             ))
-        if operation == "pin_setup":
-            body.addWidget(label("本机 PIN 只在当前 Windows 账户使用，加密备份仍需要主密码。", "muted", wrap=True))
+        elif operation == "pin_setup":
+            body.addWidget(label("本机 PIN 仅在当前电脑有效，导出备份后仍需用主密码恢复。", "muted", wrap=True))
+        elif operation == "bio_setup":
+            body.addWidget(label("验证一次主密码即可开启 Mac Touch ID 指纹解锁（导出备份仍需用主密码）。", "muted", wrap=True))
         form = QFormLayout()
         self.inputs = {}
         for key, title in self.FIELDS[operation]:
             edit = VaultLine(parent=self)
-            edit.setMaxLength(4 if key.startswith("pin") else 256)
+            max_len = 4 if key.startswith("pin") else (64 if key in ("new", "check") else 256)
+            edit.setMaxLength(max_len)
             edit.setEchoMode(QLineEdit.EchoMode.Password)
             form.addRow(title, edit)
             self.inputs[key] = edit

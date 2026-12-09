@@ -1,4 +1,5 @@
 from dataclasses import dataclass
+import sys
 
 from app.modules.windows_processes import sample_process_table
 
@@ -55,7 +56,8 @@ def workspace_matches(workspace, query):
 
 
 def running_processes():
-    return tuple((row.pid, row.name) for row in sample_process_table({}) if row.pid > 4 and row.name)
+    min_pid = 4 if sys.platform == "win32" else 1
+    return tuple((row.pid, row.name) for row in sample_process_table({}) if row.pid > min_pid and row.name)
 
 
 def process_matches(rows, query):

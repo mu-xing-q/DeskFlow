@@ -1,12 +1,13 @@
 import ctypes
 from pathlib import Path
 import subprocess
-import sys
 
 import pythoncom
 import pywintypes
 import win32gui
 from win32com.propsys import propsys, pscon
+
+from app.core.autostart import launch_argv
 
 
 APP_USER_MODEL_ID = "DeskFlow.DeskFlow"
@@ -26,14 +27,7 @@ def set_process_identity() -> None:
 
 
 def launch_command(*arguments: str) -> str:
-    target = Path(sys.executable)
-    if getattr(sys, "frozen", False):
-        return subprocess.list2cmdline([str(target), *arguments])
-    windowed = target.with_name("pythonw.exe")
-    if windowed.is_file():
-        target = windowed
-    entry = Path(__file__).resolve().parents[2] / "main.py"
-    return subprocess.list2cmdline([str(target), str(entry), *arguments])
+    return subprocess.list2cmdline(launch_argv(*arguments))
 
 
 def set_window_identity(hwnd: int, icon_path: Path) -> None:

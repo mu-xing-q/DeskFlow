@@ -1,3 +1,4 @@
+from datetime import datetime
 from pathlib import Path
 import logging
 import time
@@ -56,6 +57,7 @@ class VaultSession(QObject):
         self.page = window.vault_page
         self.tray = tray
         self.store = VaultStore(paths.vault, paths.root / "backups")
+        self.backup_marker = paths.root / "config" / "vault-last-backup.txt"
         self.state = None
         self.epoch = 0
         self.job = None
@@ -99,11 +101,45 @@ class VaultSession(QObject):
         elif now - self.last_notice_check >= 60:
             self.check_expiry()
 
+    def _last_backup_text(self, initialized: bool) -> str:
+        if not initialized:
+            return ""
+        ts = None
+        try:
+            raw = self.backup_marker.read_text(encoding="utf-8").strip()
+            if raw:
+                ts = float(raw)
+        except (OSError, ValueError):
+            ts = None
+        if ts is None and self.store.backups.is_dir():
+            files = [p for p in self.store.backups.glob("*.dfvault") if not p.name.startswith("保险库恢复点-")]
+            if files:
+                ts = max(p.stat().st_mtime for p in files)
+        if ts is None:
+            return "备份状态：尚未导出过备份，建议存好记录后点「导出加密备份」留一份。"
+        days = max(0, int((time.time() - ts) // 86400))
+        date_str = datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
+        if days >= 30:
+            return f"备份状态：上次备份在 {date_str}（已过 {days} 天），建议再备份一份。"
+        return f"备份状态：上次备份于 {date_str}"
+
     def update_status(self):
         initialized = self.store.available()
         unlocked = self.state is not None
         self.page.set_state(initialized=initialized, unlocked=unlocked)
         self.page.indicate_pin(initialized and self.store.has_local_pin())
+        self.page.indicate_touch_id(
+            supported=self.store.supports_touch_id(),
+            enabled=initialized and self.store.has_touch_id(),
+        )
+        backup_msg = self._last_backup_text(initialized)
+        self.page.backup_hint.setText(backup_msg)
+        if initialized:
+            extra = "支持在「安全与备份」中开启 Mac 指纹解锁，换电脑恢复需用主密码。" if self.store.supports_touch_id() else "请将主密码另记在安全处，换电脑恢复需用主密码。"
+            self.page.locked_backup_tip.setText(f"{backup_msg}\n{extra}")
+        else:
+            extra = "设置完成后可在 Mac 上开启 Touch ID 指纹一键解锁。" if self.store.supports_touch_id() else "请将主密码另记在安全处，并定期导出加密备份。"
+            self.page.locked_backup_tip.setText(f"小提醒：主密码最低 4 位即可设置。{extra}")
         self.window.dashboard.vault_status.setText(
             "已解锁" if unlocked else ("已锁定" if initialized else "尚未设置主密码")
         )
@@ -177,7 +213,7 @@ class VaultSession(QObject):
             self.update_status()
             return
         if error:
-            if kind in ("unlock", "pin_unlock"):
+            if kind in ("unlock", "pin_unlock", "bio_unlock"):
                 self.next_unlock_at = time.monotonic() + 1
             self.page.status.setText(error)
             self.update_status()
@@ -186,18 +222,18 @@ class VaultSession(QObject):
             if self.state is not None:
                 self.state.forget()
             self.state = result
-            if kind in ("initialize", "unlock", "pin_unlock"):
+            if kind in ("initialize", "unlock", "pin_unlock", "bio_unlock"):
                 self.last_activity = time.monotonic()
                 self.idle.start()
             self.update_status()
             self.refresh()
-            self.page.status.setText("保险库已解锁。" if kind in ("unlock", "pin_unlock") else "已保存。")
+            self.page.status.setText("保险库已解锁。" if kind in ("unlock", "pin_unlock", "bio_unlock") else "已保存。")
             if kind == "notice":
                 count, self.notice_count = self.notice_count, 0
                 self.tray.showMessage("DeskFlow · 保险库到期提醒",
                                       f"有 {count} 项订阅已到期，可在保险库中查看。",
                                       QSystemTrayIcon.MessageIcon.Information)
-            if kind in ("initialize", "unlock", "pin_unlock"):
+            if kind in ("initialize", "unlock", "pin_unlock", "bio_unlock"):
                 self.state_changed.emit()
                 self.check_expiry()
             return
@@ -208,10 +244,18 @@ class VaultSession(QObject):
                 text += f" 原保险库已保存为 {result.name}。"
             self.page.status.setText(text)
         elif kind == "export":
+            try:
+                self.backup_marker.write_text(str(time.time()), encoding="utf-8")
+            except OSError:
+                pass
+            self.update_status()
             self.page.status.setText("加密备份已导出。")
         elif kind in ("pin_setup", "pin_remove"):
             self.update_status()
             self.page.status.setText("已设置本机 PIN。" if kind == "pin_setup" else "已移除本机 PIN。")
+        elif kind in ("bio_setup", "bio_remove"):
+            self.update_status()
+            self.page.status.setText("已开启 Touch ID 指纹解锁，下次可直接按指纹打开。" if kind == "bio_setup" else "已关闭 Touch ID 指纹解锁。")
 
     def _save(self, data, kind="save"):
         session = OpenVault(self.state.key, self.state.envelope, dict(self.state.data))
@@ -256,7 +300,7 @@ class VaultSession(QObject):
             return
         if self.job is not None or self.shutdown_started:
             return
-        if operation in ("initialize", "unlock", "pin_unlock"):
+        if operation in ("initialize", "unlock", "pin_unlock", "bio_unlock"):
             self.authenticate(operation)
             return
         if operation == "restore":
@@ -274,6 +318,12 @@ class VaultSession(QObject):
                 self._launch("pin_setup", self.store.set_local_pin, self.state.envelope, *values)
         elif operation == "pin_remove":
             self._launch("pin_remove", self.store.remove_local_pin)
+        elif operation == "bio_setup":
+            values = self._master("bio_setup")
+            if values and self.state is not None:
+                self._launch("bio_setup", self.store.set_touch_id, self.state.envelope, *values)
+        elif operation == "bio_remove":
+            self._launch("bio_remove", self.store.remove_touch_id)
         elif operation == "rotate":
             values = self._master("rotate")
             if values and self.state is not None:
@@ -292,6 +342,35 @@ class VaultSession(QObject):
                     self._save(data)
         elif operation == "website":
             self.open_website()
+        elif operation in ("copy_user", "copy_secret"):
+            self.quick_copy(operation == "copy_secret")
+
+    def quick_copy(self, secret: bool):
+        row = self.state.data["records"].get(self.page.selected())
+        if row is None:
+            return
+        fields = row.get("fields") or {}
+        if secret:
+            keys = ("password", "secret", "pin", "code", "token", "key", "cvv", "number")
+            value = next((fields.get(k) for k in keys if fields.get(k)), "")
+            if not value:
+                schema = available_types(self.state.data).get(row["kind"])
+                if schema:
+                    value = next(
+                        (fields.get(f["key"]) for f in schema[1] if f.get("style") == "secret" and fields.get(f["key"])),
+                        "",
+                    )
+            if not value:
+                self.page.status.setText("这条记录里没有可复制的密码或密钥字段。")
+                return
+            self.copy_secret(str(value))
+            return
+        keys = ("user", "username", "account", "email", "phone", "id_number", "holder", "name")
+        value = next((fields.get(k) for k in keys if fields.get(k)), "")
+        if not value:
+            self.page.status.setText("这条记录里没有可复制的账号字段。")
+            return
+        self.copy_secret(str(value))
 
     def authenticate(self, operation):
         if not self.window.isVisible() or self.window.isMinimized():
@@ -299,7 +378,10 @@ class VaultSession(QObject):
         if time.monotonic() < self.next_unlock_at:
             return
         if not self.guard.register(int(self.window.winId())):
-            self.page.status.setText("无法注册 Windows 锁屏通知，保险库暂时不可用。")
+            self.page.status.setText("无法注册系统锁屏通知，保险库暂时不可用。")
+            return
+        if operation == "bio_unlock":
+            self._launch("bio_unlock", self.store.unlock_touch_id)
             return
         values = self._master(operation)
         if values:

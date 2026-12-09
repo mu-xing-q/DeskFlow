@@ -1,14 +1,17 @@
 from random import randint
+import sys
 
 from PySide6.QtCore import QPoint, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QActionGroup, QGuiApplication, QPainter
 from PySide6.QtWidgets import (
-    QApplication, QDialog, QHBoxLayout, QMenu, QSlider, QSpinBox, QVBoxLayout, QWidget,
+    QApplication, QDialog, QHBoxLayout, QMenu, QProgressBar, QSlider, QSpinBox, QVBoxLayout, QWidget,
 )
 
 from app.core.settings import PET_SIZE_DEFAULT, PET_SIZE_MAX, PET_SIZE_MIN, PET_STYLES
-from app.ui.components import button, card, label
-from app.ui.pet_art import ART_HEIGHT, ART_WIDTH, paint_mushroom, paint_seal
+from app.ui.components import SpinBox, button, card, divider, label
+from app.ui.pet_art import ART_HEIGHT, ART_WIDTH, paint_mushroom, paint_seal, paint_sponge
+from app.ui.pet_companion import PetBubble, PetCompanion
+from app.ui.theme import LIGHT
 
 
 WINDOW_FLAGS = (
@@ -48,7 +51,7 @@ class PetSizeDialog(QDialog):
         heading = QHBoxLayout()
         heading.addWidget(label("缩放比例", "cardTitle"))
         heading.addStretch()
-        self.percent = QSpinBox(self)
+        self.percent = SpinBox(self)
         self.percent.setAccessibleName("桌宠缩放比例")
         self.percent.setRange(PET_SIZE_MIN, PET_SIZE_MAX)
         self.percent.setSuffix("%")
@@ -89,6 +92,11 @@ class PetPanel(QWidget):
     visibility_changed = Signal()
     search_requested = Signal()
     capture_requested = Signal()
+    sticky_requested = Signal()
+    pomodoro_focus_requested = Signal(int)
+    pomodoro_break_requested = Signal(int)
+    pomodoro_pause_requested = Signal()
+    pomodoro_stop_requested = Signal()
     task_requested = Signal(int)
     website_requested = Signal(int)
     process_requested = Signal(int)
@@ -101,55 +109,112 @@ class PetPanel(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, False)
+        if sys.platform == "darwin":
+            # 防止切换到其他应用时 macOS 自动隐藏 Tool 类型的悬浮面板
+            self.setAttribute(Qt.WidgetAttribute.WA_MacAlwaysShowToolWindow, True)
+        self.theme = LIGHT
         self.setWindowTitle("桌宠 · DeskFlow")
-        self.setFixedWidth(298)
+        self.setFixedWidth(308)
 
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
-        frame, contents = card(self, margin=14, spacing=8)
+        frame, contents = card(self, margin=16, spacing=10, role="petCard")
         outer.addWidget(frame)
 
         header = QHBoxLayout()
+        header.setSpacing(6)
         self.heading = label("", "section")
         header.addWidget(self.heading)
+        self.status = label("等待采样", "muted")
+        self.status.setAccessibleName("性能采集状态")
+        header.addWidget(self.status)
         header.addStretch()
         close = button("×", "petClose", frame)
         close.setAccessibleName("收起桌宠面板")
         close.clicked.connect(self.hide)
         header.addWidget(close)
         contents.addLayout(header)
-        self.status = label("等待采样", "muted", wrap=True)
-        self.status.setAccessibleName("性能采集状态")
-        contents.addWidget(self.status)
 
         stats = QHBoxLayout()
-        self.cpu = self._metric(stats, "CPU 使用率")
-        self.memory = self._metric(stats, "内存使用率")
+        stats.setSpacing(8)
+        self.cpu, self.cpu_bar = self._metric(stats, "CPU 使用率", frame)
+        self.memory, self.memory_bar = self._metric(stats, "内存使用率", frame)
         contents.addLayout(stats)
+
+        # 轻量番茄专注条
+        pomo_box, pomo_col = card(frame, margin=9, spacing=6, role="subtleCard")
+        pomo_row = QHBoxLayout()
+        pomo_row.setSpacing(6)
+        self.pomo_label = label("番茄专注 · 今日 0 个", "muted", parent=pomo_box)
+        pomo_row.addWidget(self.pomo_label, 1)
+        self.pomo_focus_btn = button("25分", "quiet", pomo_box)
+        self.pomo_focus_btn.setToolTip("开始 25 分钟专注番茄钟")
+        self.pomo_focus_btn.clicked.connect(lambda: self.pomodoro_focus_requested.emit(25))
+        pomo_row.addWidget(self.pomo_focus_btn)
+        self.pomo_break_btn = button("5分休", "quiet", pomo_box)
+        self.pomo_break_btn.setToolTip("开始 5 分钟短休息")
+        self.pomo_break_btn.clicked.connect(lambda: self.pomodoro_break_requested.emit(5))
+        pomo_row.addWidget(self.pomo_break_btn)
+        self.pomo_pause_btn = button("暂停", "quiet", pomo_box)
+        self.pomo_pause_btn.clicked.connect(self.pomodoro_pause_requested.emit)
+        self.pomo_pause_btn.hide()
+        pomo_row.addWidget(self.pomo_pause_btn)
+        self.pomo_stop_btn = button("结束", "quiet", pomo_box)
+        self.pomo_stop_btn.clicked.connect(self.pomodoro_stop_requested.emit)
+        self.pomo_stop_btn.hide()
+        pomo_row.addWidget(self.pomo_stop_btn)
+        pomo_col.addLayout(pomo_row)
+        contents.addWidget(pomo_box)
+
+        contents.addWidget(divider(frame))
         self.today = label("今日待办 —", "muted")
         contents.addWidget(self.today)
         self.task_rows = self._quick_rows(contents, self.task_requested, 2)
         self.website_rows = self._quick_rows(contents, self.website_requested, 1)
-        self.process_title = label("CPU 占用前五", "muted")
+        self.process_title = label("最占性能的软件", "muted")
         self.process_title.hide()
         contents.addWidget(self.process_title)
         self.process_rows = self._quick_rows(contents, self.process_requested, 5)
+
+        contents.addWidget(divider(frame))
         actions = QHBoxLayout()
+        actions.setSpacing(8)
         monitor = button("系统监控", "secondary", frame)
         monitor.clicked.connect(self.open_monitor)
-        workbench = button("工作台", "primary", frame)
+        workbench = button("打开工作台", "primary", frame)
         workbench.clicked.connect(self.open_workbench)
         actions.addWidget(monitor)
         actions.addWidget(workbench)
         contents.addLayout(actions)
         capture_tools = QHBoxLayout()
+        capture_tools.setSpacing(6)
         capture = button("快速记一笔", "secondary", frame)
         capture.clicked.connect(self.capture_requested.emit)
         capture_tools.addWidget(capture)
-        search = button("全局搜索", "secondary", frame)
+        sticky = button("贴便利贴", "secondary", frame)
+        sticky.setToolTip("直接在桌面贴一张可打字的彩色便利贴")
+        sticky.clicked.connect(self.sticky_requested.emit)
+        capture_tools.addWidget(sticky)
+        search = button("搜索", "secondary", frame)
+        search.setToolTip("打开全局搜索")
         search.clicked.connect(self.search_requested.emit)
         capture_tools.addWidget(search)
         contents.addLayout(capture_tools)
+
+    def render_pomodoro(self, phase: str, remaining: int, paused: bool, done_today: int) -> None:
+        running = phase != "idle"
+        self.pomo_focus_btn.setVisible(not running)
+        self.pomo_break_btn.setVisible(not running)
+        self.pomo_pause_btn.setVisible(running)
+        self.pomo_stop_btn.setVisible(running)
+        if not running:
+            self.pomo_label.setText(f"番茄专注 · 今日 {done_today} 个")
+            return
+        clock = PetCompanion.format_clock(remaining)
+        tag = "专注中" if phase == "focus" else "休息中"
+        state = "（已暂停）" if paused else ""
+        self.pomo_label.setText(f"{tag}  {clock}{state}")
+        self.pomo_pause_btn.setText("继续" if paused else "暂停")
 
     def _quick_rows(self, layout, signal, count):
         controls = []
@@ -199,15 +264,33 @@ class PetPanel(QWidget):
         self.visibility_changed.emit()
 
     @staticmethod
-    def _metric(stats, title):
-        column = QVBoxLayout()
-        column.setSpacing(1)
-        column.addWidget(label(title, "muted"))
-        value = label("—", "value")
+    def _metric(stats, title, parent):
+        box, column = card(parent, margin=10, spacing=4, role="subtleCard")
+        column.addWidget(label(title, "muted", parent=box))
+        value = label("—", "petValue", parent=box)
         value.setAccessibleName(title)
         column.addWidget(value)
-        stats.addLayout(column, 1)
-        return value
+        bar = QProgressBar(box)
+        bar.setProperty("role", "mini")
+        bar.setRange(0, 100)
+        bar.setTextVisible(False)
+        bar.setValue(0)
+        column.addWidget(bar)
+        stats.addWidget(box, 1)
+        return value, bar
+
+    def _update_bar(self, bar: QProgressBar, percent: float | None):
+        if percent is None:
+            bar.setValue(0)
+            return
+        clamped = max(0, min(100, int(round(percent))))
+        bar.setValue(clamped)
+        color = self.theme.danger if clamped >= 85 else (self.theme.warn if clamped >= 65 else self.theme.accent)
+        bar.setStyleSheet(
+            f"QProgressBar {{ background: {self.theme.pill_bg}; border: 0; border-radius: 3px; "
+            f"max-height: 5px; min-height: 5px; }}"
+            f"QProgressBar::chunk {{ background: {color}; border-radius: 3px; }}"
+        )
 
     def render(self, sample, status):
         for element, text in (
@@ -217,6 +300,8 @@ class PetPanel(QWidget):
         ):
             if element.text() != text:
                 element.setText(text)
+        self._update_bar(self.cpu_bar, sample.cpu if sample is not None else None)
+        self._update_bar(self.memory_bar, sample.memory if sample is not None else None)
 
 
 class DesktopPet(QWidget):
@@ -226,6 +311,9 @@ class DesktopPet(QWidget):
     position_changed = Signal(QPoint)
     size_requested = Signal()
     style_requested = Signal(str)
+    sticky_requested = Signal(object)
+    reminder_toggled = Signal(str, bool)
+    notify_requested = Signal(str, str)
 
     def __init__(self):
         super().__init__(None, WINDOW_FLAGS)
@@ -233,13 +321,50 @@ class DesktopPet(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, False)
+        if sys.platform == "darwin":
+            # 防止切换到其他应用时 macOS 自动隐藏桌宠
+            self.setAttribute(Qt.WidgetAttribute.WA_MacAlwaysShowToolWindow, True)
         self.setCursor(Qt.CursorShape.OpenHandCursor)
         self.panel = PetPanel()
+        self.bubble = PetBubble()
+        self.companion = PetCompanion(self)
+        self.companion.pomodoro_changed.connect(self._on_pomodoro_changed)
+        self.companion.speak_requested.connect(lambda text, ms: self.bubble.say(self, text, duration_ms=ms))
+        self.companion.notify_requested.connect(self.notify_requested.emit)
         self.panel.open_workbench.connect(self.open_workbench)
         self.panel.open_monitor.connect(self.open_monitor)
+        self.panel.sticky_requested.connect(lambda: (self.panel.hide(), self.sticky_requested.emit(self.pos() - QPoint(310, 120))))
+        self.panel.pomodoro_focus_requested.connect(self.companion.start_focus)
+        self.panel.pomodoro_break_requested.connect(self.companion.start_break)
+        self.panel.pomodoro_pause_requested.connect(self.companion.toggle_pause)
+        self.panel.pomodoro_stop_requested.connect(self.companion.stop_timer)
         self.panel.content_resized.connect(self._place_panel)
+
         self.menu = QMenu(self)
         self.menu.addAction("打开工作台", self.open_workbench.emit)
+        self.menu.addAction("贴一张便利贴", lambda: self.sticky_requested.emit(self.pos() - QPoint(310, 120)))
+        self.menu.addSeparator()
+        pomo_menu = self.menu.addMenu("专注番茄钟")
+        pomo_menu.addAction("开始专注（25 分钟）", lambda: self.companion.start_focus(25))
+        pomo_menu.addAction("短专注（15 分钟）", lambda: self.companion.start_focus(15))
+        pomo_menu.addAction("短休息（5 分钟）", lambda: self.companion.start_break(5))
+        pomo_menu.addSeparator()
+        self.pomo_pause_action = pomo_menu.addAction("暂停 / 继续", self.companion.toggle_pause)
+        self.pomo_stop_action = pomo_menu.addAction("结束番茄钟", self.companion.stop_timer)
+        self.pomo_pause_action.setEnabled(False)
+        self.pomo_stop_action.setEnabled(False)
+
+        care_menu = self.menu.addMenu("健康小提醒")
+        self.water_action = care_menu.addAction("喝水提醒")
+        self.water_action.setCheckable(True)
+        self.water_action.triggered.connect(lambda checked: self.reminder_toggled.emit("water", checked))
+        self.eye_action = care_menu.addAction("护眼提醒")
+        self.eye_action.setCheckable(True)
+        self.eye_action.triggered.connect(lambda checked: self.reminder_toggled.emit("eye", checked))
+        care_menu.addSeparator()
+        care_menu.addAction("戳一下打招呼", self.companion.greet)
+
+        self.menu.addSeparator()
         self.menu.addAction("调整大小…", self.size_requested.emit)
         styles = self.menu.addMenu("换造型")
         group = QActionGroup(styles)
@@ -271,6 +396,16 @@ class DesktopPet(QWidget):
 
     def apply_preferences(self, settings):
         self.set_appearance(settings.pet_style)
+        self.water_action.setChecked(settings.water_reminder)
+        self.water_action.setText(f"喝水提醒（每 {settings.water_interval} 分钟）")
+        self.eye_action.setChecked(settings.eye_reminder)
+        self.eye_action.setText(f"护眼提醒（每 {settings.eye_interval} 分钟）")
+        self.companion.configure_reminders(
+            water_on=settings.water_reminder,
+            water_min=settings.water_interval,
+            eye_on=settings.eye_reminder,
+            eye_min=settings.eye_interval,
+        )
         size = self._size_at(settings.pet_size)
         size_changed = size != self.size()
         if size_changed:
@@ -290,7 +425,9 @@ class DesktopPet(QWidget):
         if self.appearance == appearance:
             return
         self.appearance = appearance
-        name = "小红菇" if appearance == "mushroom" else "糯糯"
+        self.companion.set_appearance(appearance)
+        names = {"mushroom": "小红菇", "seal": "糯糯", "sponge": "泡泡宝"}
+        name = names.get(appearance, "小红菇")
         self.panel.heading.setText(name)
         self.panel.setWindowTitle(f"{name} · DeskFlow")
         self.setAccessibleName(f"{name}。拖动移动，点击打开面板。")
@@ -357,6 +494,8 @@ class DesktopPet(QWidget):
         self.move(fit_position(target, self.size(), screen.availableGeometry()))
         if self.panel.isVisible():
             self._place_panel()
+        if self.bubble.isVisible():
+            self.bubble.reposition()
 
     def _screen_added(self, screen):
         screen.availableGeometryChanged.connect(self._reposition)
@@ -373,6 +512,25 @@ class DesktopPet(QWidget):
         self.update()
         self.blink.start(145 if self.blinking else randint(3300, 6800))
 
+    def _on_pomodoro_changed(self, phase: str, remaining: int, paused: bool, done_today: int) -> None:
+        self.panel.render_pomodoro(phase, remaining, paused, done_today)
+        running = phase != "idle"
+        self.pomo_pause_action.setEnabled(running)
+        self.pomo_stop_action.setEnabled(running)
+        self.pomo_pause_action.setText("继续番茄钟" if paused else "暂停番茄钟")
+        names = {"mushroom": "小红菇", "seal": "糯糯", "sponge": "泡泡宝"}
+        name = names.get(self.appearance, "小红菇")
+        if running:
+            tag = "专注中" if phase == "focus" else "休息中"
+            self.setToolTip(f"{name} · {tag} {PetCompanion.format_clock(remaining)}")
+        else:
+            self.setToolTip(f"{name} · 拖动移动，点击打开面板")
+
+    def set_theme(self, theme):
+        self.panel.theme = theme
+        self.panel.update()
+        self.bubble.apply_theme(theme)
+
     def set_dark(self, dark):
         self.dark = dark
         self.update()
@@ -385,6 +543,7 @@ class DesktopPet(QWidget):
         self.blink.stop()
         self.blinking = False
         self.panel.hide()
+        self.bubble.hide()
         self.menu.hide()
         super().hideEvent(event)
 
@@ -393,6 +552,8 @@ class DesktopPet(QWidget):
         painter.scale(self.width() / ART_WIDTH, self.height() / ART_HEIGHT)
         if self.appearance == "mushroom":
             paint_mushroom(painter, blinking=self.blinking, hovering=self.underMouse())
+        elif self.appearance == "sponge":
+            paint_sponge(painter, blinking=self.blinking, hovering=self.underMouse(), dark=self.dark)
         else:
             paint_seal(painter, blinking=self.blinking, hovering=self.underMouse(), dark=self.dark)
 
@@ -422,6 +583,8 @@ class DesktopPet(QWidget):
             self.setCursor(Qt.CursorShape.ClosedHandCursor)
         if self.dragging:
             self.move(self.press_position + delta)
+            if self.bubble.isVisible():
+                self.bubble.reposition()
 
     def mouseReleaseEvent(self, event):
         if event.button() != Qt.MouseButton.LeftButton or self.press_point is None:
@@ -465,6 +628,8 @@ class DesktopPet(QWidget):
         self.panel.move(fit_position(QPoint(x, y), self.panel.size(), area))
 
     def dispose(self):
+        self.companion.stop_all()
         self.hide()
+        self.bubble.deleteLater()
         self.panel.deleteLater()
         self.deleteLater()

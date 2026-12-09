@@ -74,6 +74,7 @@ class WorkspaceData:
             args.append(word)
         return self._list(
             "SELECT notes.id, notes.title, notes.tags, notes.favorite, notes.pinned, notes.updated_at, "
+            "substr(notes.body, 1, 140) AS excerpt, "
             "categories.name AS category FROM notes LEFT JOIN categories ON categories.id=notes.category_id "
             "WHERE " + " AND ".join(where) + " ORDER BY notes.pinned DESC, notes.updated_at DESC, notes.id DESC",
             args,

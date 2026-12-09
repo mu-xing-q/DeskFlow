@@ -2,6 +2,7 @@ from datetime import datetime
 import json
 from pathlib import Path
 import sqlite3
+import sys
 from tempfile import TemporaryDirectory
 import unittest
 
@@ -82,8 +83,14 @@ class WorkspaceStageThreeTests(unittest.TestCase):
         self.data.mark_opened(first)
         self.assertEqual(self.data.shortcuts(mode="recent")[0]["id"], first)
         self.assertEqual(validate_target("website", "example.org"), "https://example.org")
+        sample_script = r"C:\Test\script.pyw" if sys.platform == "win32" else "/tmp/script.pyw"
         with self.assertRaises(WorkspaceError):
-            validate_target("file", r"C:\Test\script.pyw")
+            validate_target("file", sample_script)
+        if sys.platform == "darwin":
+            self.assertEqual(validate_target("application", "/Applications/Safari.app"), "/Applications/Safari.app")
+            self.assertEqual(validate_target("command", "/tmp/demo.sh"), "/tmp/demo.sh")
+            with self.assertRaises(WorkspaceError):
+                validate_target("file", "/Applications/Safari.app")
         for bad in ("file:///C:/file", "javascript:alert(1)", "https://host:bad", "https://user@host", "https://host/a b"):
             with self.subTest(bad=bad), self.assertRaises(WorkspaceError):
                 validate_target("website", bad)

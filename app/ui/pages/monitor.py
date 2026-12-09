@@ -33,7 +33,7 @@ class Trend(QWidget):
             painter.drawText(bounds, Qt.AlignmentFlag.AlignCenter, "等待采样")
             return
         end = self.samples[-1][0]
-        for index, color in ((1, self.theme.accent), (2, "#258575" if self.theme == LIGHT else "#69C9B5")):
+        for index, color in ((1, self.theme.accent), (2, self.theme.success)):
             painter.setPen(QPen(QColor(color), 2))
             trace = QPainterPath()
             last_time = None
@@ -67,11 +67,20 @@ class MonitorPage(QWidget):
         metrics = QGridLayout()
         metrics.setSpacing(12)
         self.values = {}
+        self.badges = {}
         for pos, (key, title) in enumerate((
             ("cpu", "CPU 使用率"), ("memory", "内存使用率"), ("disk", "磁盘读写"), ("network", "网络收发"),
         )):
             frame, column = card(self)
-            column.addWidget(label(title, "cardTitle"))
+            head = QHBoxLayout()
+            head.addWidget(label(title, "cardTitle"))
+            head.addStretch()
+            if key in ("cpu", "memory"):
+                badge = label("", "badge", parent=frame)
+                badge.hide()
+                head.addWidget(badge)
+                self.badges[key] = badge
+            column.addLayout(head)
             value = label("—", "value")
             detail = label("", "muted", wrap=True)
             column.addWidget(value)
@@ -96,17 +105,40 @@ class MonitorPage(QWidget):
         body.addWidget(frame)
 
         frame, contents = card(self)
-        contents.addWidget(label("存储卷", "section"))
+        vol_head = QHBoxLayout()
+        vol_head.addWidget(label("硬盘空间", "section"))
+        vol_head.addStretch()
+        self.disk_badge = label("", "badge", parent=frame)
+        self.disk_badge.hide()
+        vol_head.addWidget(self.disk_badge)
+        contents.addLayout(vol_head)
         self.volumes = label("—", "muted", wrap=True)
         contents.addWidget(self.volumes)
         body.addWidget(frame)
         body.addStretch()
 
+    def _set_badge(self, badge, text: str | None, level: str = "ok"):
+        if not text or self.trend.theme is None:
+            badge.hide()
+            return
+        t = self.trend.theme
+        colors = {
+            "ok": (t.success_bg, t.success),
+            "warn": (t.warn_bg, t.warn),
+            "high": (t.danger_bg, t.danger),
+        }
+        bg, fg = colors[level]
+        badge.setText(text)
+        badge.setStyleSheet(
+            f"background: {bg}; color: {fg}; border-radius: 7px; "
+            f"padding: 2px 9px; font-size: 11px; font-weight: 600;"
+        )
+        badge.show()
+
     def set_theme(self, theme):
         self.trend.theme = theme
         self.cpu_legend.setStyleSheet(f"color: {theme.accent};")
-        memory_color = "#258575" if theme == LIGHT else "#69C9B5"
-        self.memory_legend.setStyleSheet(f"color: {memory_color};")
+        self.memory_legend.setStyleSheet(f"color: {theme.success};")
         self.trend.update()
 
     def render(self, sample, status):
@@ -115,10 +147,39 @@ class MonitorPage(QWidget):
             for value, detail in self.values.values():
                 value.setText("—")
                 detail.clear()
+            for badge in (*self.badges.values(), self.disk_badge):
+                badge.hide()
             self.volumes.setText("—")
             self.trend.samples = ()
             self.trend.update()
             return
+
+        if sample.cpu is None:
+            self._set_badge(self.badges["cpu"], None)
+        elif sample.cpu < 45:
+            self._set_badge(self.badges["cpu"], "很流畅", "ok")
+        elif sample.cpu < 80:
+            self._set_badge(self.badges["cpu"], "有点忙", "warn")
+        else:
+            self._set_badge(self.badges["cpu"], "负载偏高", "high")
+
+        if sample.memory < 80:
+            self._set_badge(self.badges["memory"], "正常", "ok")
+        elif sample.memory < 90:
+            self._set_badge(self.badges["memory"], "偏满", "warn")
+        else:
+            self._set_badge(self.badges["memory"], "较紧张", "high")
+
+        if sample.volumes:
+            min_free_gb = min(v.free for v in sample.volumes) / (1024 ** 3)
+            if min_free_gb >= 30:
+                self._set_badge(self.disk_badge, "空间充足", "ok")
+            elif min_free_gb >= 15:
+                self._set_badge(self.disk_badge, "建议清理", "warn")
+            else:
+                self._set_badge(self.disk_badge, "空间紧张", "high")
+        else:
+            self._set_badge(self.disk_badge, None)
 
         percent = f"{sample.cpu:.1f}%" if sample.cpu is not None else "采样中"
         memory_used = sample.total_memory - sample.available_memory

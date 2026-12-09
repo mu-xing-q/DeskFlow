@@ -1,5 +1,6 @@
 import os
 from pathlib import Path
+import signal
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
@@ -41,12 +42,18 @@ class SamplingTests(unittest.TestCase):
 
     def test_grouping_requires_path_and_valid_parent_creation_time(self):
         def row(pid, parent, created, path):
-            return ProcessRow(Identity(pid, created), parent, "test.exe", path, 4, 100, "observed")
+            return ProcessRow(Identity(pid, created), parent, "test", path, 4, 100, "observed")
 
-        root = row(50, 0, 20, r"C:\apps\test.exe")
-        joined = row(52, 50, 30, r"c:\Apps\Test.exe")
-        other = row(53, 50, 40, r"C:\other\test.exe")
-        reused = row(54, 50, 10, r"C:\apps\test.exe")
+        if sys.platform == "win32":
+            root = row(50, 0, 20, r"C:\apps\test.exe")
+            joined = row(52, 50, 30, r"c:\Apps\Test.exe")
+            other = row(53, 50, 40, r"C:\other\test.exe")
+            reused = row(54, 50, 10, r"C:\apps\test.exe")
+        else:
+            root = row(50, 0, 20, "/Applications/Test.app/Contents/MacOS/test")
+            joined = row(52, 50, 30, "/Applications/Test.app/Contents/MacOS/./test")
+            other = row(53, 50, 40, "/Applications/Other.app/Contents/MacOS/test")
+            reused = row(54, 50, 10, "/Applications/Test.app/Contents/MacOS/test")
         groups = {group.root.identity.pid: group for group in group_rows((root, joined, other, reused))}
         self.assertEqual(set(groups), {50, 53, 54})
         self.assertEqual(groups[50].members, (root, joined))
@@ -79,13 +86,15 @@ class WindowsProcessActionTests(unittest.TestCase):
         self.actions = ProcessActions()
 
     def _spawn(self, code, *args, gui=False, no_console=False):
-        executable = sys.executable if gui else sys._base_executable
-        if no_console:
-            executable = str(Path(executable).with_name("pythonw.exe"))
-        child = subprocess.Popen(
-            [executable, "-c", code, *args],
-            creationflags=subprocess.CREATE_NO_WINDOW,
-        )
+        if sys.platform == "win32":
+            executable = sys.executable if gui else sys._base_executable
+            if no_console:
+                executable = str(Path(executable).with_name("pythonw.exe"))
+            kwargs = {"creationflags": subprocess.CREATE_NO_WINDOW}
+        else:
+            executable = sys.executable
+            kwargs = {}
+        child = subprocess.Popen([executable, "-c", code, *args], **kwargs)
 
         def cleanup():
             if child.poll() is None:
@@ -125,12 +134,14 @@ class WindowsProcessActionTests(unittest.TestCase):
         with self.assertRaisesRegex(ActionError, "身份已变化"):
             self.actions.force(Identity(target.pid, target.created - 1), ())
         with self.assertRaisesRegex(ActionError, "保护名单"):
-            self.actions.force(target, (path_key(sys._base_executable),))
+            child_exe = sys._base_executable if sys.platform == "win32" else psutil.Process(child.pid).exe()
+            self.actions.force(target, (path_key(child_exe),))
         with self.assertRaisesRegex(ActionError, "受到保护"):
             self.actions.force(self._target(os.getpid()), ())
         self.assertIsNone(child.poll())
         self.actions.force(target, ())
-        self.assertEqual(child.wait(timeout=5), 1)
+        expected_code = 1 if sys.platform == "win32" else -signal.SIGKILL
+        self.assertEqual(child.wait(timeout=5), expected_code)
 
     def test_normal_close_reaches_real_window(self):
         with TemporaryDirectory() as directory:
@@ -153,11 +164,12 @@ class WindowsProcessActionTests(unittest.TestCase):
         with TemporaryDirectory() as directory:
             go = Path(directory) / "go"
             ready = Path(directory) / "ready"
+            spawn_flag = ",creationflags=subprocess.CREATE_NO_WINDOW" if sys.platform == "win32" else ""
             root = self._spawn(
                 "import pathlib,subprocess,sys,time\n"
                 "go,ready=map(pathlib.Path,sys.argv[1:])\n"
                 "while not go.exists(): time.sleep(.03)\n"
-                "child=subprocess.Popen([sys.executable,'-c','import time; time.sleep(45)'],creationflags=subprocess.CREATE_NO_WINDOW)\n"
+                f"child=subprocess.Popen([sys.executable,'-c','import time; time.sleep(45)']{spawn_flag})\n"
                 "ready.write_text(str(child.pid))\n"
                 "child.wait()\n"
                 "time.sleep(45)",
@@ -175,5 +187,6 @@ class WindowsProcessActionTests(unittest.TestCase):
             plan = self.actions.inspect_tree(target, ())
             self.assertEqual([member.pid for member in plan.targets], [root.pid, child_pid])
             self.actions.force_tree(plan, ())
-            self.assertEqual(root.wait(timeout=5), 1)
+            expected_code = 1 if sys.platform == "win32" else -signal.SIGKILL
+            self.assertEqual(root.wait(timeout=5), expected_code)
             child.wait(timeout=5)

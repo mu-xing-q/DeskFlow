@@ -1,3 +1,5 @@
+import sys
+
 from PySide6.QtCore import Signal
 from PySide6.QtWidgets import QMenu, QSystemTrayIcon
 
@@ -38,5 +40,10 @@ class TrayIcon(QSystemTrayIcon):
         self.window.restore()
 
     def _restore_on_click(self, reason) -> None:
+        # macOS 菜单栏图标单击会直接展开上下文菜单，避免同时强行弹出主窗口遮挡菜单
+        if sys.platform == "darwin":
+            if reason == QSystemTrayIcon.ActivationReason.DoubleClick:
+                self.window.restore()
+            return
         if reason == QSystemTrayIcon.ActivationReason.Trigger:
             self.window.restore()
