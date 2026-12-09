@@ -1,5 +1,5 @@
 from PySide6.QtCore import QSignalBlocker, QSize, QTimer, Qt, Signal
-from PySide6.QtWidgets import QHBoxLayout, QHeaderView, QLabel, QStackedWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QHBoxLayout, QHeaderView, QLabel, QMenu, QStackedWidget, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget
 
 from app.security.vault_records import available_types
 from app.ui.components import button, card, label
@@ -32,21 +32,53 @@ class VaultPage(QWidget):
         pane = QWidget(self.stack)
         body = QVBoxLayout(pane)
         body.setContentsMargins(0, 0, 0, 0)
-        surface, contents = card(pane, margin=25, spacing=13)
+        body.setSpacing(14)
+        body.addSpacing(22)
+        center_row = QHBoxLayout()
+        center_row.addStretch()
+        surface, contents = card(pane, margin=34, spacing=14)
+        surface.setMinimumWidth(460)
+        surface.setMaximumWidth(560)
         self.mark = QLabel(surface)
-        self.mark.setProperty("role", "tile")
-        self.mark.setFixedSize(48, 48)
+        self.mark.setProperty("role", "vaultMark")
+        self.mark.setFixedSize(58, 58)
         self.mark.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        contents.addWidget(self.mark)
-        self.heading = label("个人保险库", "section")
+        mark_row = QHBoxLayout()
+        mark_row.addStretch()
+        mark_row.addWidget(self.mark)
+        mark_row.addStretch()
+        contents.addLayout(mark_row)
+
+        self.heading = label("个人保险库", "title")
+        self.heading.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.heading.setStyleSheet("font-size: 20px;")
         contents.addWidget(self.heading)
+
         self.description = label("", "muted", wrap=True)
+        self.description.setAlignment(Qt.AlignmentFlag.AlignCenter)
         contents.addWidget(self.description)
+
+        badges = QHBoxLayout()
+        badges.setSpacing(6)
+        badges.addStretch()
+        for tag in ("本地高强度加密", "不上传云端", "仅本机可看"):
+            badges.addWidget(label(tag, "badge", parent=surface))
+        badges.addStretch()
+        contents.addLayout(badges)
+        contents.addSpacing(4)
+
         actions = QHBoxLayout()
+        actions.setSpacing(10)
+        actions.addStretch()
         self.primary = button("设置主密码", "primary", pane)
         self.primary.clicked.connect(lambda: self.action.emit("unlock" if self.initialized else "initialize"))
         actions.addWidget(self.primary)
-        self.pin_button = button("本机 PIN 解锁", "secondary", pane)
+        self.bio_button = button("指纹解锁", "secondary", pane)
+        self.bio_button.setToolTip("使用 Mac Touch ID 快速解锁保险库")
+        self.bio_button.clicked.connect(lambda: self.action.emit("bio_unlock"))
+        self.bio_button.hide()
+        actions.addWidget(self.bio_button)
+        self.pin_button = button("PIN 解锁", "secondary", pane)
         self.pin_button.clicked.connect(lambda: self.action.emit("pin_unlock"))
         self.pin_button.hide()
         actions.addWidget(self.pin_button)
@@ -55,7 +87,20 @@ class VaultPage(QWidget):
         actions.addWidget(self.restore)
         actions.addStretch()
         contents.addLayout(actions)
-        body.addWidget(surface)
+
+        tip_box, tip_layout = card(surface, margin=11, spacing=2, role="noticeBanner")
+        self.locked_backup_tip = label(
+            "小提醒：主密码最低 4 位即可设置，请另记在安全处并定期导出备份。",
+            "muted", wrap=True, parent=tip_box,
+        )
+        self.locked_backup_tip.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        tip_layout.addWidget(self.locked_backup_tip)
+        contents.addSpacing(4)
+        contents.addWidget(tip_box)
+
+        center_row.addWidget(surface, 1)
+        center_row.addStretch()
+        body.addLayout(center_row)
         body.addStretch()
         self.stack.addWidget(pane)
 
@@ -94,7 +139,8 @@ class VaultPage(QWidget):
         self.rows = QTreeWidget()
         self.rows.setHeaderLabels(("名称", "类型", "分类", "标签"))
         self.rows.setRootIsDecorated(False)
-        self.rows.setAlternatingRowColors(True)
+        self.rows.setAlternatingRowColors(False)
+        self.rows.setIndentation(0)
         self.rows.header().setStretchLastSection(False)
         self.rows.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         for column, width in ((1, 86), (2, 84), (3, 105)):
@@ -105,8 +151,12 @@ class VaultPage(QWidget):
         body.addWidget(self.rows, 1)
 
         actions = QHBoxLayout()
+        actions.setSpacing(8)
         for key, title, style in (
-            ("edit", "查看或编辑", "primary"), ("website", "打开网址", "secondary"),
+            ("edit", "查看或编辑", "primary"),
+            ("copy_user", "复制账号", "secondary"),
+            ("copy_secret", "复制密码", "secondary"),
+            ("website", "打开网址", "secondary"),
             ("delete", "删除", "danger"),
         ):
             control = button(title, style, pane)
@@ -114,24 +164,26 @@ class VaultPage(QWidget):
             self.open_buttons[key] = control
             actions.addWidget(control)
         actions.addStretch()
-        body.addLayout(actions)
-        maintenance = QHBoxLayout()
+        # 将低频的备份、改主密码与本机 PIN 管理收纳进下拉菜单，避免底部堆三排按钮
+        self.security_button = button("安全与备份", "secondary", pane)
+        self.security_menu = QMenu(self.security_button)
         for key, title in (("export", "导出加密备份"), ("restore", "恢复加密备份"), ("rotate", "修改主密码")):
-            control = button(title, "secondary", pane)
-            control.clicked.connect(lambda _selected=False, name=key: self.action.emit(name))
-            self.open_buttons[key] = control
-            maintenance.addWidget(control)
-        maintenance.addStretch()
-        body.addLayout(maintenance)
-        pin_actions = QHBoxLayout()
+            act = self.security_menu.addAction(title, lambda name=key: self.action.emit(name))
+            self.open_buttons[key] = act
+        self.security_menu.addSeparator()
+        for key, title in (("bio_setup", "开启 Touch ID 指纹解锁"), ("bio_remove", "关闭 Touch ID 指纹解锁")):
+            act = self.security_menu.addAction(title, lambda name=key: self.action.emit(name))
+            act.setVisible(False)
+            self.open_buttons[key] = act
         for key, title in (("pin_setup", "设置本机 PIN"), ("pin_remove", "移除本机 PIN")):
-            control = button(title, "secondary", pane)
-            control.clicked.connect(lambda _selected=False, name=key: self.action.emit(name))
-            self.open_buttons[key] = control
-            pin_actions.addWidget(control)
-        pin_actions.addStretch()
-        body.addLayout(pin_actions)
-        body.addWidget(label("敏感内容请使用记录内的「复制」。Windows 剪贴板历史和云同步仍可能保留副本。", "muted", wrap=True))
+            act = self.security_menu.addAction(title, lambda name=key: self.action.emit(name))
+            self.open_buttons[key] = act
+        self.security_button.setMenu(self.security_menu)
+        actions.addWidget(self.security_button)
+        body.addLayout(actions)
+        self.backup_hint = label("", "muted", wrap=True)
+        body.addWidget(self.backup_hint)
+        body.addWidget(label("复制的密码会在倒计时后自动清空。系统剪贴板历史或第三方剪贴板工具仍可能保留副本。", "muted", wrap=True))
 
         self.debounce = QTimer(self, interval=180, singleShot=True)
         self.debounce.timeout.connect(self.filter_changed)
@@ -160,13 +212,20 @@ class VaultPage(QWidget):
         self.pin_button.setVisible(paired)
         self.open_buttons["pin_remove"].setVisible(paired)
 
+    def indicate_touch_id(self, *, supported: bool, enabled: bool):
+        self.bio_button.setVisible(supported and enabled)
+        self.open_buttons["bio_setup"].setVisible(supported and not enabled)
+        self.open_buttons["bio_remove"].setVisible(supported and enabled)
+
     def update_controls(self, *_):
         enabled = not self.busy
         self.primary.setEnabled(enabled)
+        self.bio_button.setEnabled(enabled)
         self.pin_button.setEnabled(enabled)
         self.restore.setEnabled(enabled)
+        self.security_button.setEnabled(enabled)
         for key, control in self.open_buttons.items():
-            valid_selection = key not in ("edit", "website", "delete") or self.selected() is not None
+            valid_selection = key not in ("edit", "copy_user", "copy_secret", "website", "delete") or self.selected() is not None
             control.setEnabled(key == "lock" or (enabled and valid_selection))
 
     def selected(self):

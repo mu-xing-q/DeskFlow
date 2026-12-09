@@ -33,10 +33,15 @@ class VaultStoreTests(unittest.TestCase):
         data.mkdir()
         backups.mkdir()
         self.store = VaultStore(data / "vault.db", backups)
+        self.addCleanup(self.store.remove_local_pin)
+        self.addCleanup(self.store.remove_touch_id)
 
     def test_uninitialized_then_encrypted_save_and_unlock(self):
+        # 最低允许 4 位主密码，少于 4 位或超过 64 位均拒绝
         with self.assertRaises(VaultError):
-            self.store.initialize("short")
+            self.store.initialize("123")
+        with self.assertRaises(VaultError):
+            self.store.initialize("a" * 65)
         self.assertFalse(self.store.available())
         session = self.store.initialize(OLD)
         initial = session.envelope
@@ -88,10 +93,8 @@ class VaultStoreTests(unittest.TestCase):
         self.store.restore(recovery, NEW)
         self.assertEqual(self.store.unlock(NEW).data["records"][identifier], record())
 
-    def test_device_pin_requires_a_long_master_and_never_unlocks_export(self):
+    def test_device_pin_works_and_never_unlocks_export(self):
         pin = "0427"
-        with self.assertRaises(VaultError):
-            self.store.initialize(pin)
         session = self.store.initialize(OLD)
         identifier = new_record_id()
         self.store.save(session, {"types": {}, "records": {identifier: record()}})
@@ -116,18 +119,24 @@ class VaultStoreTests(unittest.TestCase):
         self.assertFalse(self.store.has_local_pin())
         self.assertEqual(self.store.unlock(OLD).data["records"][identifier], record())
 
-    def test_legacy_four_digit_master_can_still_unlock_then_migrate(self):
+    def test_four_digit_master_password_and_rotation(self):
         pin = "0427"
-        salt = urandom(SALT_SIZE)
-        blob = _seal(_derive(pin, salt), salt, {"types": {}, "records": {}})
-        self.store._replace(None, blob)
+        session = self.store.initialize(pin)
         self.assertEqual(self.store.unlock(pin).data["records"], {})
-        with self.assertRaisesRegex(VaultError, "旧式四位"):
-            self.store.set_local_pin(blob, pin, "6042")
-        with self.assertRaises(VaultError):
-            self.store.change_password(blob, pin, "6042")
-        self.store.change_password(blob, pin, NEW)
+        # 允许从 4 位主密码改为新 4 位或更长主密码，且支持设置本机 PIN
+        self.store.change_password(session.envelope, pin, "6042")
+        self.assertEqual(self.store.unlock("6042").data["records"], {})
+        cur = self.store.unlock("6042").envelope
+        self.store.set_local_pin(cur, "6042", "1357")
+        self.assertEqual(self.store.unlock_local("1357").data["records"], {})
+        self.store.change_password(cur, "6042", NEW)
         self.assertEqual(self.store.unlock(NEW).data["records"], {})
+        # 超过 64 位的旧长密码仍可通过 _derive 兼容解锁
+        legacy_long = "x" * 96
+        salt = urandom(SALT_SIZE)
+        blob = _seal(_derive(legacy_long, salt), salt, {"types": {}, "records": {}})
+        self.store._replace(self.store.encrypted(), blob)
+        self.assertEqual(self.store.unlock(legacy_long).data["records"], {})
 
     def test_custom_types_expiry_and_strong_password(self):
         session = self.store.initialize(OLD)

@@ -149,6 +149,7 @@ class WorkspaceSession(QObject):
     def choose_transfer(self, operation):
         if self.job is not None or not self.window.notes_page.flush():
             return
+        self.window.notes_page.flush_floaters()
         page = self.window.settings_page
         backups = self.paths.root / "backups"
         if operation == "export":
@@ -188,7 +189,7 @@ class WorkspaceSession(QObject):
         if success and operation != "export":
             notes = self.window.notes_page
             if operation == "restore":
-                notes.close_floaters()
+                notes.close_floaters(persist=True)
                 notes.load_note(None)
             notes.refresh(reload_editor=True)
             self.window.tasks_page.refresh()

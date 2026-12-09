@@ -1,11 +1,16 @@
 from pathlib import Path
+import plistlib
+import sys
 from tempfile import TemporaryDirectory
 import unittest
+from unittest.mock import patch
 
-import win32gui
+if sys.platform == "win32":
+    import win32gui
 from PySide6.QtCore import QEventLoop, QTimer
 from PySide6.QtWidgets import QApplication, QWidget
 
+from app.core.autostart import set_autostart
 from app.core.hotkeys import ACTION_IDS, HotkeyError, WindowsHotkeys, parse_shortcut
 from app.core.instance import InstanceGate
 from app.core.paths import AppPaths
@@ -47,8 +52,13 @@ class DesktopServiceTests(unittest.TestCase):
         second.close()
 
     def test_shortcut_parsing_rejects_sequences_and_bare_keys(self):
-        self.assertEqual(parse_shortcut("Ctrl+Alt+Space"), (0x4003, 0x20))
-        self.assertEqual(parse_shortcut("Ctrl+Shift+F11"), (0x4006, 0x7A))
+        if sys.platform == "win32":
+            self.assertEqual(parse_shortcut("Ctrl+Alt+Space"), (0x4003, 0x20))
+            self.assertEqual(parse_shortcut("Ctrl+Shift+F11"), (0x4006, 0x7A))
+        elif sys.platform == "darwin":
+            self.assertEqual(parse_shortcut("Ctrl+Alt+Space"), (0x0900, 0x31))
+            self.assertEqual(parse_shortcut("Meta+Alt+Space"), (0x1800, 0x31))
+            self.assertEqual(parse_shortcut("Ctrl+Shift+F11"), (0x0300, 0x67))
         for value in ("K", "Ctrl+K, Ctrl+L", "Ctrl+F12", "Ctrl+"):
             with self.subTest(shortcut=value), self.assertRaises(HotkeyError):
                 parse_shortcut(value)
@@ -73,7 +83,10 @@ class DesktopServiceTests(unittest.TestCase):
             with self.assertRaises(HotkeyError):
                 peer.apply((("task", "Ctrl+Alt+Shift+F10"),))
             self.assertEqual(peer.bindings["task"], parse_shortcut("Ctrl+Alt+Shift+F9"))
-            win32gui.PostMessage(primary.hwnd, 0x0312, ACTION_IDS["search"], 0)
+            if sys.platform == "win32":
+                win32gui.PostMessage(primary.hwnd, 0x0312, ACTION_IDS["search"], 0)
+            else:
+                self.assertTrue(primary.dispatch(ACTION_IDS["search"]))
             loop = QEventLoop()
             QTimer.singleShot(100, loop.quit)
             loop.exec()
@@ -83,6 +96,20 @@ class DesktopServiceTests(unittest.TestCase):
             peer.close()
             first.close()
             second.close()
+
+    @unittest.skipUnless(sys.platform == "darwin", "macOS LaunchAgent test")
+    def test_macos_launch_agent_autostart(self):
+        with TemporaryDirectory() as temp:
+            plist_path = Path(temp) / "com.deskflow.app.plist"
+            with patch("app.core.autostart.launch_agent_path", return_value=plist_path):
+                set_autostart(True)
+                self.assertTrue(plist_path.is_file())
+                data = plistlib.loads(plist_path.read_bytes())
+                self.assertEqual(data["Label"], "com.deskflow.app")
+                self.assertTrue(data["RunAtLoad"])
+                self.assertIn("--background", data["ProgramArguments"])
+                set_autostart(False)
+                self.assertFalse(plist_path.exists())
 
     def test_search_ranks_titles_and_covers_local_sources(self):
         with TemporaryDirectory() as temp:

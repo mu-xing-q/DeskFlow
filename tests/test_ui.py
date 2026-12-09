@@ -1,9 +1,11 @@
 from pathlib import Path
 import re
 import sqlite3
+import sys
 import time
 
-import win32gui
+if sys.platform == "win32":
+    import win32gui
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -208,9 +210,25 @@ class WorkbenchTests(unittest.TestCase):
         self.addCleanup(restored.dispose)
         restored.apply_preferences(SettingsStore(self.paths.settings).load())
         self.assertEqual(restored.appearance, "seal")
+        pet.style_actions["sponge"].trigger()
+        self.assertEqual(pet.appearance, "sponge")
+        self.assertEqual(pet.panel.heading.text(), "泡泡宝")
+        self.assertNotEqual(pet.grab().toImage(), mushroom)
         pet.style_actions["mushroom"].trigger()
         self.assertTrue(pet.style_actions["mushroom"].isChecked())
         self.assertEqual(SettingsStore(self.paths.settings).load().pet_style, "mushroom")
+
+    def test_skin_switches_and_persists_across_all_skins(self):
+        window = self.flow.window
+        self.assertEqual(window.theme.key, "paper")
+        for key in ("mushroom", "sponge", "paper"):
+            window.skin_dots[key].click()
+            self.assertEqual(window.theme.key, key)
+            self.assertEqual(window.settings_page.skin.currentData(), key)
+            self.assertTrue(window.settings_page.skin_cards[key].isChecked())
+            self.assertEqual(SettingsStore(self.paths.settings).load().skin, key)
+            if key in ("mushroom", "sponge"):
+                self.assertEqual(self.flow.pet.appearance, key)
 
     def test_pet_size_preview_cancel_and_save(self):
         pet = self.flow.pet
@@ -328,8 +346,9 @@ class WorkbenchTests(unittest.TestCase):
     def test_launcher_requires_confirmation_before_running_command(self):
         window = self.flow.window
         window.navigate("launcher")
+        cmd_target = r"C:\Test\script.ps1" if sys.platform == "win32" else "/tmp/script.sh"
         self.flow.workspace.save_shortcut(
-            title="示例命令", kind="command", target=r"C:\Test\script.ps1", arguments="-Example",
+            title="示例命令", kind="command", target=cmd_target, arguments="-Example",
             description="", tags="", category_id=None, favorite=False, pinned=False,
         )
         page = window.launcher_page
@@ -398,7 +417,10 @@ class WorkbenchTests(unittest.TestCase):
             if isinstance(dialog, RecordEditor):
                 observed.append(dialog.inputs["password"].echoMode().name)
                 dialog.reveal("password")
-                win32gui.PostMessage(session.guard.hwnd, 0x02B1, 0x7, 0)
+                if sys.platform == "win32":
+                    win32gui.PostMessage(session.guard.hwnd, 0x02B1, 0x7, 0)
+                else:
+                    session.guard.trigger_lock_event()
 
         QTimer.singleShot(0, post_lock)
         fallback = QTimer()
@@ -484,24 +506,54 @@ class WorkbenchTests(unittest.TestCase):
             formats[key] = value
             sequence[0] += 1
 
-        with patch("app.security.windows_guards.win32clipboard.OpenClipboard"), \
-                patch("app.security.windows_guards.win32clipboard.CloseClipboard"), \
-                patch("app.security.windows_guards.win32clipboard.EmptyClipboard", side_effect=empty), \
-                patch("app.security.windows_guards.win32clipboard.SetClipboardData", side_effect=set_data), \
-                patch("app.security.windows_guards.win32clipboard.SetClipboardText", side_effect=lambda val, key: set_data(key, val)), \
-                patch("app.security.windows_guards.win32clipboard.IsClipboardFormatAvailable", side_effect=formats.__contains__), \
-                patch("app.security.windows_guards.win32clipboard.GetClipboardData", side_effect=formats.__getitem__), \
-                patch("app.security.windows_guards.user32.GetClipboardSequenceNumber", side_effect=lambda: sequence[0]):
-            self.assertTrue(clipboard.copy("test secret only", 30))
-            self.assertIn(clipboard.token, formats.values())
-            clipboard.clear_owned()
-            self.assertFalse(formats)
-            self.assertTrue(clipboard.copy("test secret only", 30))
-            # Even the same text and copied format markers remain untouched after a later write.
-            sequence[0] += 1
-            clipboard.clear_owned()
-            self.assertIn("test secret only", formats.values())
-            self.assertEqual(len(cleared), 3)
+        if sys.platform == "win32":
+            with patch("app.security.windows_guards.win32clipboard.OpenClipboard"), \
+                    patch("app.security.windows_guards.win32clipboard.CloseClipboard"), \
+                    patch("app.security.windows_guards.win32clipboard.EmptyClipboard", side_effect=empty), \
+                    patch("app.security.windows_guards.win32clipboard.SetClipboardData", side_effect=set_data), \
+                    patch("app.security.windows_guards.win32clipboard.SetClipboardText", side_effect=lambda val, key: set_data(key, val)), \
+                    patch("app.security.windows_guards.win32clipboard.IsClipboardFormatAvailable", side_effect=formats.__contains__), \
+                    patch("app.security.windows_guards.win32clipboard.GetClipboardData", side_effect=formats.__getitem__), \
+                    patch("app.security.windows_guards.user32.GetClipboardSequenceNumber", side_effect=lambda: sequence[0]):
+                self.assertTrue(clipboard.copy("test secret only", 30))
+                self.assertIn(clipboard.token, formats.values())
+                clipboard.clear_owned()
+                self.assertFalse(formats)
+                self.assertTrue(clipboard.copy("test secret only", 30))
+                # Even the same text and copied format markers remain untouched after a later write.
+                sequence[0] += 1
+                clipboard.clear_owned()
+                self.assertIn("test secret only", formats.values())
+                self.assertEqual(len(cleared), 3)
+        elif sys.platform == "darwin":
+            class FakePasteboard:
+                def set_secret(self, text, token):
+                    empty()
+                    formats["text"] = text
+                    formats["token"] = token
+                    return sequence[0]
+
+                def change_count(self):
+                    return sequence[0]
+
+                def read_token(self):
+                    return formats.get("token")
+
+                def clear(self):
+                    empty()
+                    return sequence[0]
+
+            with patch("app.security.windows_guards.mac_pasteboard", FakePasteboard()):
+                self.assertTrue(clipboard.copy("test secret only", 30))
+                self.assertEqual(formats["token"], clipboard.token)
+                clipboard.clear_owned()
+                self.assertFalse(formats)
+                self.assertTrue(clipboard.copy("test secret only", 30))
+                # 即便内容和 token 相同，changeCount 变化后也不得误清后续剪贴板内容
+                sequence[0] += 1
+                clipboard.clear_owned()
+                self.assertEqual(formats["text"], "test secret only")
+                self.assertEqual(len(cleared), 3)
 
     def test_close_exits_when_tray_is_unavailable(self):
         window = self.flow.window

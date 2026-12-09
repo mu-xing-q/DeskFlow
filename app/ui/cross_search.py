@@ -1,15 +1,20 @@
 import logging
 import sqlite3
+import sys
 
-from PySide6.QtCore import QEvent, QObject, QPoint, QRunnable, QThreadPool, QTimer, Qt, Signal, Slot
+from PySide6.QtCore import QEvent, QObject, QPoint, QRunnable, QSize, QThreadPool, QTimer, Qt, Signal, Slot
 from PySide6.QtGui import QCursor, QGuiApplication
 from PySide6.QtWidgets import (
-    QApplication, QDialog, QHBoxLayout, QLineEdit, QListWidget, QListWidgetItem,
+    QApplication, QDialog, QFrame, QHBoxLayout, QLabel, QLineEdit, QListWidget, QListWidgetItem,
     QPlainTextEdit, QVBoxLayout,
 )
 
 from app.modules.cross_search import KINDS, Match, process_matches, ranked, running_processes, title_score, workspace_matches
 from app.ui.components import button, label
+from app.ui.delegates import META_ROLE, SearchRowDelegate
+from app.ui.icons import icon
+from app.ui.theme import LIGHT
+from app.ui.window import activate_macos_app
 from app.ui.workspace_widgets import choice
 
 
@@ -56,22 +61,55 @@ class SearchDialog(QDialog):
         super().__init__(None, Qt.WindowType.Tool | Qt.WindowType.WindowStaysOnTopHint)
         self.setWindowTitle("DeskFlow · 全局搜索")
         self.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, False)
-        self.resize(610, 405)
+        if sys.platform == "darwin":
+            self.setAttribute(Qt.WidgetAttribute.WA_MacAlwaysShowToolWindow, True)
+        self.resize(620, 420)
         body = QVBoxLayout(self)
-        body.setContentsMargins(14, 14, 14, 13)
-        body.setSpacing(9)
-        self.query = QLineEdit(placeholderText="搜索备忘录、待办、快捷入口和进程")
+        body.setContentsMargins(16, 16, 16, 13)
+        body.setSpacing(10)
+
+        bar = QFrame(self, objectName="SearchBar")
+        bar_row = QHBoxLayout(bar)
+        bar_row.setContentsMargins(13, 4, 10, 4)
+        bar_row.setSpacing(8)
+        self.search_icon = QLabel(bar)
+        self.search_icon.setFixedSize(20, 20)
+        self.search_icon.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        bar_row.addWidget(self.search_icon)
+        self.query = QLineEdit(placeholderText="搜索备忘录、待办、快捷入口、进程…")
+        self.query.setProperty("role", "searchInput")
         self.query.setClearButtonEnabled(True)
         self.query.setMaxLength(160)
         self.query.installEventFilter(self)
-        body.addWidget(self.query)
+        bar_row.addWidget(self.query, 1)
+        body.addWidget(bar)
+
         self.results = QListWidget(self)
+        self.results.setProperty("role", "searchList")
         self.results.setAccessibleName("搜索结果")
+        self.results.setMouseTracking(True)
+        self.results.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        self.results.setVerticalScrollMode(QListWidget.ScrollMode.ScrollPerPixel)
+        self.delegate = SearchRowDelegate(self.results)
+        self.results.setItemDelegate(self.delegate)
         self.results.installEventFilter(self)
         self.results.itemDoubleClicked.connect(self._submit)
         body.addWidget(self.results, 1)
+
+        footer = QHBoxLayout()
+        footer.setSpacing(6)
         self.status = label("↑ ↓ 选择  ·  Enter 打开  ·  Esc 关闭", "muted")
-        body.addWidget(self.status)
+        footer.addWidget(self.status)
+        footer.addStretch()
+        for key_cap in ("↑↓", "Enter", "Esc"):
+            footer.addWidget(label(key_cap, "kbd", parent=self))
+        body.addLayout(footer)
+        self.set_theme(LIGHT)
+
+    def set_theme(self, theme):
+        self.delegate.theme = theme
+        self.search_icon.setPixmap(icon("search", theme.accent, 18).pixmap(QSize(18, 18), self.search_icon.devicePixelRatioF()))
+        self.results.viewport().update()
 
     def display(self, rows, message=""):
         current = self.results.currentItem()
@@ -80,8 +118,14 @@ class SearchDialog(QDialog):
         self.results.clear()
         for index, result in enumerate(rows):
             secondary = f" · {result.detail}" if result.detail else ""
-            item = QListWidgetItem(f"{result.title}\n{KINDS[result.kind]}{secondary}")
+            badge = f"{KINDS[result.kind]}{secondary}"
+            item = QListWidgetItem(f"{result.title}\n{badge}")
             item.setData(Qt.ItemDataRole.UserRole, result)
+            item.setData(META_ROLE, {
+                "kind": result.kind,
+                "title": result.title,
+                "badge": badge,
+            })
             self.results.addItem(item)
             if selected is not None and (result.kind, result.target) == (selected.kind, selected.target):
                 selected_row = index
@@ -138,11 +182,15 @@ class DesktopSearch(QObject):
         self.processes = ()
         self.loading_results = False
 
+    def set_theme(self, theme):
+        self.dialog.set_theme(theme)
+
     def show(self):
         self.open_revision += 1
         self.processes = ()
         center_panel(self.dialog)
         self.dialog.display(DEFAULT_ACTIONS)
+        activate_macos_app()
         self.dialog.show()
         self.dialog.raise_()
         self.dialog.activateWindow()
@@ -235,6 +283,8 @@ class CaptureDialog(QDialog):
         super().__init__(None, Qt.WindowType.Tool | Qt.WindowType.WindowStaysOnTopHint)
         self.setWindowTitle("DeskFlow · 快速记录")
         self.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, False)
+        if sys.platform == "darwin":
+            self.setAttribute(Qt.WidgetAttribute.WA_MacAlwaysShowToolWindow, True)
         self.resize(390, 245)
         layout = QVBoxLayout(self)
         self.kind = choice((("备忘录", "note"), ("今日待办", "task")), self)

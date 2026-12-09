@@ -3,6 +3,7 @@ import json
 import logging
 import os
 from pathlib import Path
+import sys
 from tempfile import NamedTemporaryFile
 
 
@@ -10,19 +11,32 @@ PET_SIZE_MIN = 50
 PET_SIZE_MAX = 200
 PET_SIZE_DEFAULT = 100
 PET_STYLE_DEFAULT = "mushroom"
-PET_STYLES = {"mushroom": "像素红蘑菇", "seal": "小海豹糯糯"}
+PET_STYLES = {
+    "mushroom": "像素红蘑菇",
+    "seal": "小海豹糯糯",
+    "sponge": "阳光小海绵",
+}
 HOTKEY_ACTIONS = {
     "search": "全局搜索", "workbench": "打开工作台", "note": "快速备忘录",
     "task": "快速待办", "lock": "锁定保险库",
 }
-DEFAULT_HOTKEYS = tuple((name, "Ctrl+Alt+Space" if name == "search" else "") for name in HOTKEY_ACTIONS)
+# macOS 上 Qt 的 Ctrl 对应 Command，Meta 对应 Control；使用 Meta+Alt+Space (⌃⌥Space) 避免与 Finder 搜索 ⌘⌥Space 冲突
+_DEFAULT_SEARCH_HOTKEY = "Meta+Alt+Space" if sys.platform == "darwin" else "Ctrl+Alt+Space"
+DEFAULT_HOTKEYS = tuple((name, _DEFAULT_SEARCH_HOTKEY if name == "search" else "") for name in HOTKEY_ACTIONS)
 THEME_OPTIONS = {"light": "浅色", "dark": "深色", "system": "跟随系统"}
+SKIN_DEFAULT = "paper"
+SKIN_OPTIONS = {
+    "paper": "暖纸手账（简约基础）",
+    "mushroom": "森林小红菇（卡通主题）",
+    "sponge": "海绵海底（卡通主题）",
+}
 PAGES = {
     "home": "工作台",
     "monitor": "系统监控",
-    "processes": "进程管理",
+    "processes": "运行中的软件",
     "notes": "备忘录",
     "tasks": "待办事项",
+    "snippets": "常用语",
     "vault": "个人保险库",
     "launcher": "快捷导航",
     "settings": "设置",
@@ -32,6 +46,7 @@ PAGES = {
 @dataclass(frozen=True)
 class Settings:
     theme: str = "light"
+    skin: str = SKIN_DEFAULT
     startup_page: str = "home"
     close_to_tray: bool = True
     autostart: bool = False
@@ -50,6 +65,10 @@ class Settings:
     pet_size: int = PET_SIZE_DEFAULT
     pet_opacity: int = 100
     pet_position: tuple[int, int] | None = None
+    water_reminder: bool = False
+    water_interval: int = 45
+    eye_reminder: bool = False
+    eye_interval: int = 40
     vault_lock_minutes: int = 5
     vault_clip_seconds: int = 30
 
@@ -71,6 +90,7 @@ class SettingsStore:
             return Settings()
 
         theme = document.get("theme")
+        skin = document.get("skin")
         startup_page = document.get("startup_page")
         pet_style = document.get("pet_style")
         close_to_tray = document.get("close_to_tray")
@@ -112,6 +132,7 @@ class SettingsStore:
                     shortcuts[pair[0]] = pair[1]
         return Settings(
             theme=theme if isinstance(theme, str) and theme in THEME_OPTIONS else defaults.theme,
+            skin=skin if isinstance(skin, str) and skin in SKIN_OPTIONS else defaults.skin,
             startup_page=(
                 startup_page if isinstance(startup_page, str) and startup_page in PAGES
                 else defaults.startup_page
@@ -135,6 +156,10 @@ class SettingsStore:
             pet_size=bounded("pet_size", PET_SIZE_MIN, PET_SIZE_MAX),
             pet_opacity=bounded("pet_opacity", 55, 100),
             pet_position=position,
+            water_reminder=boolean("water_reminder"),
+            water_interval=bounded("water_interval", 15, 180),
+            eye_reminder=boolean("eye_reminder"),
+            eye_interval=bounded("eye_interval", 15, 180),
             vault_lock_minutes=bounded("vault_lock_minutes", 1, 120),
             vault_clip_seconds=bounded("vault_clip_seconds", 5, 120),
         )

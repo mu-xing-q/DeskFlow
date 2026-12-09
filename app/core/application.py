@@ -1,11 +1,13 @@
 from dataclasses import replace
+from datetime import datetime
 import logging
+from pathlib import Path
 import sqlite3
 import sys
 
-from PySide6.QtCore import QObject, QThread, QTimer, Qt, QUrl, Signal, Slot
+from PySide6.QtCore import QObject, QRunnable, QThread, QThreadPool, QTimer, Qt, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices
-from PySide6.QtWidgets import QApplication, QMessageBox, QSystemTrayIcon
+from PySide6.QtWidgets import QApplication, QFileDialog, QMessageBox, QSystemTrayIcon
 
 from app import __version__
 from app.core.autostart import set_autostart
@@ -15,16 +17,50 @@ from app.core.instance import InstanceGate
 from app.core.paths import AppPaths
 from app.core.settings import Settings, SettingsStore
 from app.database.workspace import WorkspaceError, initialize_workspace
+from app.modules.full_backup import export_full_backup, inspect_full_backup, restore_full_backup
 from app.modules.monitor_worker import MonitorWorker
 from app.modules.workspace_data import WorkspaceData
+from app.security.vault_records import VaultError
 from app.ui.desktop_actions import DesktopActions
 from app.ui.icons import icon
+from app.ui.pages.vault_editor import MasterDialog
 from app.ui.pet import DesktopPet
-from app.ui.theme import DARK, LIGHT, apply_theme
+from app.ui.theme import DARK, LIGHT, apply_theme, resolve_theme
 from app.ui.tray import TrayIcon
 from app.ui.window import MainWindow
 from app.ui.workspace_session import WorkspaceSession
+from app.ui.workspace_widgets import confirm
 from app.ui.vault_session import VaultSession
+
+
+class _FullBackupResult(QObject):
+    finished = Signal(str, object, str)  # (operation, result_dict_or_none, error_text)
+
+
+class _FullBackupJob(QRunnable):
+    def __init__(self, operation: str, paths: AppPaths, file_path: Path, vault_password: str | None = None):
+        super().__init__()
+        self.operation = operation
+        self.paths = paths
+        self.file_path = file_path
+        self.vault_password = vault_password
+        self.result = _FullBackupResult()
+
+    def run(self):
+        try:
+            if self.operation == "export":
+                info = export_full_backup(self.paths, self.file_path)
+            else:
+                info = restore_full_backup(self.paths, self.file_path, vault_password=self.vault_password)
+        except (WorkspaceError, VaultError) as known:
+            self.result.finished.emit(self.operation, None, str(known))
+        except Exception as error:
+            logging.getLogger(__name__).warning("Full backup failed (%s)", type(error).__name__)
+            self.result.finished.emit(self.operation, None, "无法完成整包备份操作，原数据已保留，请检查文件与权限。")
+        else:
+            self.result.finished.emit(self.operation, info, "")
+        finally:
+            self.vault_password = None
 
 
 class DeskFlow(QObject):
@@ -43,7 +79,12 @@ class DeskFlow(QObject):
         self.window = MainWindow(self.settings, paths.root, self.workspace)
         self.window.apply_saved_geometry(self.settings.window_geometry)
         self.window.settings_page.save_requested.connect(self.save_settings)
+        self.window.settings_page.skin_selected.connect(self.change_skin)
+        self.window.settings_page.full_backup_requested.connect(self.handle_full_backup)
+        self.window.skin_requested.connect(self.change_skin)
         self.window.settings_page.open_data_requested.connect(self.open_data)
+        self.window.notes_page.set_sticky_store(paths.stickies)
+        self.window.notes_page.sticky_open_main.connect(self._open_note_from_sticky)
         self.tray = TrayIcon(self.window)
         self.pet = DesktopPet()
         self.pet.apply_preferences(self.settings)
@@ -53,6 +94,9 @@ class DeskFlow(QObject):
         self.pet.position_changed.connect(self.save_pet_position)
         self.pet.size_requested.connect(self.adjust_pet_size)
         self.pet.style_requested.connect(self.change_pet_style)
+        self.pet.sticky_requested.connect(self._create_sticky_from_pet)
+        self.pet.reminder_toggled.connect(self._toggle_pet_reminder)
+        self.pet.notify_requested.connect(self._notify_from_pet)
         self.pet.panel.visibility_changed.connect(self.update_view)
         self.tray.pet_requested.connect(self.set_pet_visible)
         self.tray.pet.setChecked(self.settings.pet_visible)
@@ -83,12 +127,17 @@ class DeskFlow(QObject):
         self.workspace_session = WorkspaceSession(self.workspace, paths, self.window, self.tray, self.pet, self)
         self.vault = VaultSession(app, self.window, self.tray, paths, self)
         self.desktop = DesktopActions(app, self.window, self.tray, self.pet, self.workspace_session, self.vault, self)
+        self.backup_pool = QThreadPool(self)
+        self.backup_pool.setMaxThreadCount(1)
+        self.full_backup_job = None
         self.queued_geometry = None
         self.geometry_timer = QTimer(self, singleShot=True, interval=450)
         self.geometry_timer.timeout.connect(self.save_window_geometry)
         self.window.geometry_changed.connect(self.schedule_geometry_save)
         self.window.view_changed.connect(self.update_view)
         app.aboutToQuit.connect(self.save_window_geometry)
+        app.aboutToQuit.connect(self.window.snippets_page.stop_watching)
+        app.aboutToQuit.connect(lambda: self.window.notes_page.close_floaters(persist=False))
         app.aboutToQuit.connect(self.desktop.stop)
         app.aboutToQuit.connect(self.vault.shutdown)
         app.aboutToQuit.connect(self.stop_monitor)
@@ -108,12 +157,17 @@ class DeskFlow(QObject):
         self.update_view()
         self.pet.setVisible(self.settings.pet_visible)
         self.workspace_session.start()
+        self.window.snippets_page.attach_clipboard(self.app, self.vault.clipboard)
+        self.window.notes_page.restore_stickies()
 
     @Slot()
     def stop_monitor(self):
+        self.window.snippets_page.stop_watching()
+        self.window.notes_page.close_floaters(persist=False)
         if self.monitor_thread.isRunning():
             self.monitor_thread.quit()
             self.monitor_thread.wait()
+        self.backup_pool.waitForDone()
 
     def _view_mode(self):
         window = self.window
@@ -163,7 +217,7 @@ class DeskFlow(QObject):
         if self.window.dashboard.isVisible() and not self.window.isMinimized():
             self.window.dashboard.render_processes(groups, status)
         if self.window.process_page.isVisible() and not self.window.isMinimized():
-            summary = f"{sum(len(group.members) for group in groups)} 个进程 · CPU 按全机容量计" if groups else status
+            summary = f"共 {sum(len(group.members) for group in groups)} 个后台运行项" if groups else status
             self.window.process_page.render(groups, self.images, summary)
 
     @Slot(object)
@@ -252,16 +306,33 @@ class DeskFlow(QObject):
         self.window.navigate("monitor")
         self.window.restore()
 
+    @Slot(str)
+    def change_skin(self, skin: str) -> None:
+        if skin == self.settings.skin:
+            return
+        # 切换卡通主题时自动搭配对应桌宠造型（简约版保持用户当前桌宠）
+        paired_pet = {"mushroom": "mushroom", "sponge": "sponge"}.get(skin, self.settings.pet_style)
+        updated = replace(self.settings, skin=skin, pet_style=paired_pet)
+        if self.save_settings(updated, quiet=True):
+            self.window.settings_page.sync_skin_ui(skin)
+            choice = self.window.settings_page.pet_style
+            choice.setCurrentIndex(choice.findData(paired_pet))
+            self.window.settings_page.show_status("已切换主题皮肤")
+        else:
+            self.window.settings_page.sync_skin_ui(self.settings.skin)
+
     def refresh_theme(self) -> None:
         scheme = self.app.styleHints().colorScheme()
         use_dark = self.settings.theme == "dark" or (
             self.settings.theme == "system" and scheme == Qt.ColorScheme.Dark
         )
-        theme = DARK if use_dark else LIGHT
+        theme = resolve_theme(self.settings.skin, use_dark)
         if self.window.theme == theme:
             return
         apply_theme(self.app, theme)
         self.window.set_theme(theme)
+        self.desktop.search.set_theme(theme)
+        self.pet.set_theme(theme)
         self.pet.set_dark(use_dark)
 
     def schedule_geometry_save(self):
@@ -336,6 +407,152 @@ class DeskFlow(QObject):
         if not QDesktopServices.openUrl(QUrl.fromLocalFile(str(self.paths.root))):
             self.window.settings_page.show_status("无法打开本地数据目录。", error=True)
 
+    @Slot(int)
+    def _open_note_from_sticky(self, identifier: int) -> None:
+        if self.window.workspace_busy:
+            return
+        if self.window.navigate("notes"):
+            self.window.restore()
+            self.window.notes_page.open_note(identifier)
+
+    @Slot(object)
+    def _create_sticky_from_pet(self, anchor) -> None:
+        if self.window.workspace_busy:
+            return
+        self.window.notes_page.create_sticky(anchor=anchor)
+
+    @Slot(str, bool)
+    def _toggle_pet_reminder(self, kind: str, enabled: bool) -> None:
+        if kind == "water":
+            updated = replace(self.settings, water_reminder=enabled)
+            label_text = f"已开启喝水提醒（每 {self.settings.water_interval} 分钟）" if enabled else "已关闭喝水提醒"
+        else:
+            updated = replace(self.settings, eye_reminder=enabled)
+            label_text = f"已开启护眼提醒（每 {self.settings.eye_interval} 分钟）" if enabled else "已关闭护眼提醒"
+        if self.save_settings(updated, quiet=True):
+            self.window.settings_page.sync_reminders_ui(updated)
+            self.pet.bubble.say(self.pet, label_text, duration_ms=4200)
+
+    @Slot(str, str)
+    def _notify_from_pet(self, title: str, message: str) -> None:
+        if QSystemTrayIcon.isSystemTrayAvailable() and QSystemTrayIcon.supportsMessages():
+            self.tray.showMessage(title, message, QSystemTrayIcon.MessageIcon.Information)
+
+    @Slot(str)
+    def handle_full_backup(self, operation: str) -> None:
+        if self.window.workspace_busy or self.full_backup_job is not None or self.vault.job is not None:
+            return
+        if not self.window.notes_page.flush():
+            return
+        self.window.notes_page.flush_floaters()
+        page = self.window.settings_page
+        backups = self.paths.backups
+        vault_password = None
+
+        if operation == "export":
+            initial = backups / f"DeskFlow-全量备份-{datetime.now():%Y%m%d-%H%M%S}.zip"
+            selected, _ = QFileDialog.getSaveFileName(
+                self.window, "一键整包备份", str(initial), "DeskFlow 整包备份 (*.zip)",
+            )
+            if not selected:
+                return
+            target = Path(selected)
+            if not target.suffix:
+                target = target.with_suffix(".zip")
+            page.show_status("正在打包全部数据（保险库保持原加密格式）…")
+        else:
+            selected, _ = QFileDialog.getOpenFileName(
+                self.window, "选择 DeskFlow 整包备份", str(backups), "DeskFlow 整包备份 (*.zip)",
+            )
+            if not selected:
+                return
+            target = Path(selected)
+            try:
+                summary = inspect_full_backup(target)
+            except WorkspaceError as error:
+                page.show_status(str(error), error=True)
+                return
+            created_tip = f"导出时间：{summary['created_at']}\n" if summary["created_at"] else ""
+            if summary["has_vault"]:
+                box = QMessageBox(self.window)
+                box.setWindowTitle("从整包恢复")
+                box.setIcon(QMessageBox.Icon.Question)
+                box.setText(
+                    f"{created_tip}此备份包包含普通工作区、常用语/便利贴以及加密保险库。\n"
+                    "恢复前会自动把你当前数据存一份恢复点。"
+                )
+                btn_all = box.addButton("全部恢复（含保险库）", QMessageBox.ButtonRole.AcceptRole)
+                btn_plain = box.addButton("仅恢复其他数据", QMessageBox.ButtonRole.ActionRole)
+                btn_cancel = box.addButton("取消", QMessageBox.ButtonRole.RejectRole)
+                box.setDefaultButton(btn_all)
+                box.exec()
+                clicked = box.clickedButton()
+                if clicked is btn_cancel or clicked is None:
+                    return
+                if clicked is btn_all:
+                    dialog = MasterDialog(self.window, "restore")
+                    accepted = dialog.exec()
+                    values = dialog.passwords() if accepted else None
+                    dialog.wipe()
+                    dialog.deleteLater()
+                    if not values:
+                        return
+                    vault_password = values[0]
+            else:
+                if not confirm(
+                    self.window,
+                    "从整包恢复",
+                    f"{created_tip}将替换当前的备忘录、待办、快捷导航、常用语和便利贴（恢复前会自动备份当前数据）。",
+                    "开始恢复",
+                ):
+                    return
+            self.vault.lock()
+            page.show_status("正在校验并恢复整包备份…")
+
+        self.window.workspace_busy = True
+        self.window.centralWidget().setEnabled(False)
+        self.full_backup_job = _FullBackupJob(operation, self.paths, target, vault_password)
+        self.full_backup_job.result.finished.connect(self._full_backup_done)
+        self.backup_pool.start(self.full_backup_job)
+
+    @Slot(str, object, str)
+    def _full_backup_done(self, operation: str, info, error: str) -> None:
+        self.full_backup_job = None
+        self.window.workspace_busy = False
+        self.window.centralWidget().setEnabled(True)
+        page = self.window.settings_page
+        if error:
+            page.show_status(error, error=True)
+            return
+        if operation == "export":
+            self.vault.update_status()
+            items = "、".join(info["included"])
+            page.show_status(f"整包备份已导出：{info['path'].name}（含 {items}）")
+            return
+        # 恢复完成：同步刷新设置、皮肤、桌宠、便利贴、常用语、工作区和保险库状态
+        if info.get("settings_updated"):
+            reloaded = self.store.load()
+            self.settings = reloaded
+            self.window.settings = reloaded
+            page.sync_all_ui(reloaded)
+            self.pet.apply_preferences(reloaded)
+            self.pet.setVisible(reloaded.pet_visible)
+            self.refresh_theme()
+        notes = self.window.notes_page
+        notes.close_floaters(persist=False, save_layout=False)
+        notes.load_note(None)
+        notes.refresh(reload_editor=True)
+        notes.restore_stickies()
+        self.window.tasks_page.refresh()
+        self.window.launcher_page.refresh()
+        self.window.snippets_page.reload_from_disk()
+        self.workspace_session.refresh_summary()
+        self.vault.update_status()
+        extra = "；加密保险库已恢复，请用备份的主密码重新解锁" if info.get("vault_restored") else (
+            "；当前保险库保持未动" if info.get("vault_skipped") else ""
+        )
+        page.show_status(f"整包恢复完成{extra}。原数据恢复点：{info['recovery'].name}")
+
 
 def _show_startup_error(text: str) -> None:
     dialog = QMessageBox()
@@ -351,6 +568,8 @@ def run() -> int:
     app = QApplication([value for value in sys.argv if value != "--background"])
     app.setApplicationName("DeskFlow")
     app.setApplicationVersion(__version__)
+    if sys.platform == "darwin":
+        app.setQuitOnLastWindowClosed(False)
     paths = AppPaths.for_current_user()
     logger = logging.getLogger("app")
     try:
@@ -359,7 +578,8 @@ def run() -> int:
         if not gate.claim():
             if background or gate.wake_existing():
                 return 0
-            _show_startup_error("DeskFlow 已在运行，但没有响应唤起请求。可从系统托盘打开。")
+            tray_hint = "顶部菜单栏" if sys.platform == "darwin" else "系统托盘"
+            _show_startup_error(f"DeskFlow 已在运行，但没有响应唤起请求。可从{tray_hint}打开。")
             return 1
         logger = configure_logging(paths.log)
         deskflow = DeskFlow(app, paths)

@@ -1,13 +1,13 @@
 from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import datetime
+from hashlib import sha256
 import json
 import os
 from pathlib import Path
 import sqlite3
-
-import pywintypes
-import win32crypt
+import subprocess
+import sys
 from tempfile import NamedTemporaryFile
 from uuid import uuid4
 
@@ -15,7 +15,12 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 from cryptography.hazmat.primitives.kdf.argon2 import Argon2id
 
+from app.security.mac_biometrics import authenticate_touch_id, can_use_touch_id
 from app.security.vault_records import VaultError, empty_vault, validate_state
+
+if sys.platform == "win32":
+    import pywintypes
+    import win32crypt
 
 
 # This format version fixes the KDF parameters and identifies the authenticated header.
@@ -25,7 +30,64 @@ NONCE_SIZE = 12
 MAX_DATA = 8 * 1024 * 1024
 MAX_BLOB = MAX_DATA + len(MAGIC) + SALT_SIZE + NONCE_SIZE + 16
 PIN_MAGIC = b"DeskFlowDevicePin\x00\x01"
+PIN_MAGIC_MAC = b"DeskFlowMacPin\x00\x00\x00\x00\x01"
+BIO_MAGIC_MAC = b"DeskFlowMacBio\x00\x00\x00\x00\x01"
 DPAPI_NO_PROMPTS = 0x1
+KEYCHAIN_SERVICE = "DeskFlow.DevicePin"
+KEYCHAIN_BIO_SERVICE = "DeskFlow.TouchID"
+MASTER_MIN_LENGTH = 4
+MASTER_MAX_LENGTH = 64
+
+
+def _keychain_account(vault_path: Path) -> str:
+    return sha256(str(vault_path.resolve()).encode("utf-8")).hexdigest()[:32]
+
+
+def _keychain_store_secret(account: str, secret: bytes, *, service: str = KEYCHAIN_SERVICE) -> None:
+    """通过 security -i 的标准输入写入登录钥匙串，避免密钥暴露在进程命令行参数中。"""
+    hex_secret = secret.hex()
+    cmd = f'add-generic-password -U -s "{service}" -a "{account}" -w "{hex_secret}"\n'
+    result = subprocess.run(
+        ["/usr/bin/security", "-i"],
+        input=cmd,
+        text=True,
+        capture_output=True,
+        timeout=10,
+    )
+    if result.returncode != 0:
+        raise VaultError("macOS 钥匙串无法保存此设备的解锁密钥。")
+
+
+def _keychain_read_secret(account: str, *, service: str = KEYCHAIN_SERVICE) -> bytes | None:
+    result = subprocess.run(
+        ["/usr/bin/security", "find-generic-password", "-s", service, "-a", account, "-w"],
+        text=True,
+        capture_output=True,
+        timeout=10,
+    )
+    if result.returncode != 0:
+        return None
+    raw = result.stdout.strip()
+    try:
+        secret = bytes.fromhex(raw)
+    except ValueError:
+        return None
+    return secret if len(secret) == 32 else None
+
+
+def _keychain_delete_secret(account: str, *, service: str = KEYCHAIN_SERVICE) -> None:
+    try:
+        subprocess.run(
+            ["/usr/bin/security", "delete-generic-password", "-s", service, "-a", account],
+            capture_output=True,
+            timeout=10,
+        )
+    except OSError:
+        pass
+
+
+def _wrap_key_with_entropy(device_secret: bytes, entropy: bytes) -> bytes:
+    return sha256(b"DeskFlowMacPinWrap\x00\x01" + device_secret + entropy).digest()
 
 
 @dataclass(repr=False)
@@ -40,8 +102,8 @@ class OpenVault:
 
 
 def require_password(password):
-    if not 12 <= len(password) <= 256:
-        raise VaultError("主密码长度需要为 12–256 个字符。")
+    if not MASTER_MIN_LENGTH <= len(password) <= MASTER_MAX_LENGTH:
+        raise VaultError(f"主密码长度需要为 {MASTER_MIN_LENGTH}–{MASTER_MAX_LENGTH} 位。")
 
 
 def require_pin(pin):
@@ -111,6 +173,11 @@ def _connect(path, *, readonly=False):
         connection.execute("PRAGMA trusted_schema=OFF")
         with connection:
             yield connection
+        if not readonly and os.name == "posix" and path.exists():
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
     finally:
         connection.close()
 
@@ -129,6 +196,8 @@ def _atomic_write(path, payload):
     try:
         with NamedTemporaryFile(dir=path.parent, delete=False) as stream:
             temporary = Path(stream.name)
+            if os.name == "posix":
+                os.chmod(temporary, 0o600)
             stream.write(payload)
             stream.flush()
             os.fsync(stream.fileno())
@@ -226,19 +295,38 @@ class VaultStore:
             raise VaultError("保险库已变化，请重新解锁。")
         session = _unlock(expected, master)
         try:
-            if len(master) < 12:
-                raise VaultError("请先把旧式四位主密码改为至少 12 个字符，再设置本机 PIN。")
             _, vault_salt, _, _ = _parse(expected)
             salt = os.urandom(SALT_SIZE)
             entropy = _derive(pin, salt)
-            protected = win32crypt.CryptProtectData(
-                session.key, "DeskFlow device unlock", entropy, None, None, DPAPI_NO_PROMPTS,
-            )
+            if sys.platform == "win32":
+                protected = win32crypt.CryptProtectData(
+                    session.key, "DeskFlow device unlock", entropy, None, None, DPAPI_NO_PROMPTS,
+                )
+                payload = PIN_MAGIC + vault_salt + salt + protected
+            elif sys.platform == "darwin":
+                # 随机设备密钥存于 macOS 登录钥匙串，结合 Argon2id 派生的 PIN 熵做 AES-256-GCM 认证包装
+                device_secret = os.urandom(32)
+                account = _keychain_account(self.path)
+                _keychain_store_secret(account, device_secret)
+                aad = PIN_MAGIC_MAC + vault_salt + salt
+                nonce = os.urandom(NONCE_SIZE)
+                wrap_key = _wrap_key_with_entropy(device_secret, entropy)
+                sealed = AESGCM(wrap_key).encrypt(nonce, session.key, aad)
+                payload = aad + nonce + sealed
+            else:
+                raise VaultError("当前操作系统暂不支持本机 PIN 保护。")
+
             if self.encrypted() != expected:
+                if sys.platform == "darwin":
+                    _keychain_delete_secret(_keychain_account(self.path))
                 raise VaultError("保险库已变化，请重新解锁。")
-            _atomic_write(self.pin_file, PIN_MAGIC + vault_salt + salt + protected)
-        except pywintypes.error as error:
-            raise VaultError("Windows 无法保护此设备的解锁信息。") from error
+            _atomic_write(self.pin_file, payload)
+        except Exception as error:
+            if sys.platform == "win32" and isinstance(error, pywintypes.error):
+                raise VaultError("Windows 无法保护此设备的解锁信息。") from error
+            if isinstance(error, VaultError):
+                raise
+            raise VaultError("系统无法保护此设备的解锁信息。") from error
         finally:
             session.forget()
 
@@ -251,31 +339,131 @@ class VaultStore:
             raise VaultError("请先初始化保险库。")
         with self.pin_file.open("rb") as stream:
             binding = stream.read(4097)
-        header = len(PIN_MAGIC)
-        offset = header + SALT_SIZE * 2
         _, vault_salt, _, _ = _parse(blob)
-        if not (
-            offset < len(binding) <= 4096 and binding.startswith(PIN_MAGIC)
-            and binding[header:header + SALT_SIZE] == vault_salt
-        ):
-            raise VaultError("本机 PIN 已失效，请用主密码解锁后重新设置。")
-        entropy = _derive(pin, binding[header + SALT_SIZE:offset])
-        try:
-            _, key = win32crypt.CryptUnprotectData(binding[offset:], entropy, None, None, DPAPI_NO_PROMPTS)
-        except pywintypes.error:
-            raise VaultError("PIN 不正确，或当前 Windows 账户无法解锁。") from None
+
+        if sys.platform == "win32":
+            header = len(PIN_MAGIC)
+            offset = header + SALT_SIZE * 2
+            if not (
+                offset < len(binding) <= 4096 and binding.startswith(PIN_MAGIC)
+                and binding[header:header + SALT_SIZE] == vault_salt
+            ):
+                raise VaultError("本机 PIN 已失效，请用主密码解锁后重新设置。")
+            entropy = _derive(pin, binding[header + SALT_SIZE:offset])
+            try:
+                _, key = win32crypt.CryptUnprotectData(binding[offset:], entropy, None, None, DPAPI_NO_PROMPTS)
+            except pywintypes.error:
+                raise VaultError("PIN 不正确，或当前 Windows 账户无法解锁。") from None
+        elif sys.platform == "darwin":
+            header = len(PIN_MAGIC_MAC)
+            aad_end = header + SALT_SIZE * 2
+            nonce_end = aad_end + NONCE_SIZE
+            if not (
+                nonce_end + 16 < len(binding) <= 4096 and binding.startswith(PIN_MAGIC_MAC)
+                and binding[header:header + SALT_SIZE] == vault_salt
+            ):
+                raise VaultError("本机 PIN 已失效，请用主密码解锁后重新设置。")
+            device_secret = _keychain_read_secret(_keychain_account(self.path))
+            if device_secret is None:
+                raise VaultError("找不到钥匙串中的设备解锁密钥，请用主密码解锁后重新设置。")
+            entropy = _derive(pin, binding[header + SALT_SIZE:aad_end])
+            wrap_key = _wrap_key_with_entropy(device_secret, entropy)
+            try:
+                key = AESGCM(wrap_key).decrypt(
+                    binding[aad_end:nonce_end], binding[nonce_end:], binding[:aad_end],
+                )
+            except InvalidTag:
+                raise VaultError("PIN 不正确，或当前 macOS 账户无法解锁。") from None
+        else:
+            raise VaultError("当前操作系统暂不支持本机 PIN 保护。")
+
         if len(key) != 32:
             raise VaultError("本机解锁信息无效，请使用主密码。")
         return _open_with_key(blob, key)
 
+    @property
+    def bio_file(self) -> Path:
+        return self.path.with_name("vault.biometric")
+
+    def supports_touch_id(self) -> bool:
+        return can_use_touch_id()
+
+    def has_touch_id(self) -> bool:
+        return sys.platform == "darwin" and self.bio_file.is_file()
+
+    def set_touch_id(self, expected, master):
+        if sys.platform != "darwin" or not can_use_touch_id():
+            raise VaultError("当前设备暂不支持 Touch ID 指纹解锁。")
+        if self.encrypted() != expected:
+            raise VaultError("保险库已变化，请重新解锁。")
+        session = _unlock(expected, master)
+        try:
+            _, vault_salt, _, _ = _parse(expected)
+            salt = os.urandom(SALT_SIZE)
+            device_secret = os.urandom(32)
+            account = _keychain_account(self.path)
+            _keychain_store_secret(account, device_secret, service=KEYCHAIN_BIO_SERVICE)
+            aad = BIO_MAGIC_MAC + vault_salt + salt
+            nonce = os.urandom(NONCE_SIZE)
+            wrap_key = sha256(b"DeskFlowMacBioWrap\x00\x01" + device_secret + salt).digest()
+            sealed = AESGCM(wrap_key).encrypt(nonce, session.key, aad)
+            if self.encrypted() != expected:
+                _keychain_delete_secret(account, service=KEYCHAIN_BIO_SERVICE)
+                raise VaultError("保险库已变化，请重新解锁。")
+            _atomic_write(self.bio_file, aad + nonce + sealed)
+        finally:
+            session.forget()
+
+    def unlock_touch_id(self):
+        if not self.has_touch_id():
+            raise VaultError("尚未开启 Touch ID 指纹解锁。")
+        blob = self.encrypted()
+        if blob is None:
+            raise VaultError("请先设置保险库主密码。")
+        with self.bio_file.open("rb") as stream:
+            binding = stream.read(4097)
+        _, vault_salt, _, _ = _parse(blob)
+        header = len(BIO_MAGIC_MAC)
+        aad_end = header + SALT_SIZE * 2
+        nonce_end = aad_end + NONCE_SIZE
+        if not (
+            nonce_end + 16 < len(binding) <= 4096
+            and binding.startswith(BIO_MAGIC_MAC)
+            and binding[header:header + SALT_SIZE] == vault_salt
+        ):
+            raise VaultError("Touch ID 绑定已失效，请用主密码解锁后重新开启。")
+        ok, reason = authenticate_touch_id("解锁 DeskFlow 个人保险库")
+        if not ok:
+            raise VaultError(reason)
+        device_secret = _keychain_read_secret(_keychain_account(self.path), service=KEYCHAIN_BIO_SERVICE)
+        if device_secret is None:
+            raise VaultError("找不到钥匙串中的指纹解锁密钥，请用主密码解锁后重新开启。")
+        salt = binding[header + SALT_SIZE:aad_end]
+        wrap_key = sha256(b"DeskFlowMacBioWrap\x00\x01" + device_secret + salt).digest()
+        try:
+            key = AESGCM(wrap_key).decrypt(binding[aad_end:nonce_end], binding[nonce_end:], binding[:aad_end])
+        except InvalidTag:
+            raise VaultError("Touch ID 解锁校验失败，请改用主密码。") from None
+        if len(key) != 32:
+            raise VaultError("Touch ID 解锁信息无效，请改用主密码。")
+        return _open_with_key(blob, key)
+
+    def remove_touch_id(self):
+        self.bio_file.unlink(missing_ok=True)
+        if sys.platform == "darwin":
+            _keychain_delete_secret(_keychain_account(self.path), service=KEYCHAIN_BIO_SERVICE)
+
     def remove_local_pin(self):
         self.pin_file.unlink(missing_ok=True)
+        if sys.platform == "darwin":
+            _keychain_delete_secret(_keychain_account(self.path))
 
     def _remove_pin_after_change(self):
         try:
             self.remove_local_pin()
+            self.remove_touch_id()
         except OSError:
-            # A new vault salt also makes a stale pairing unusable after a password change.
+            # 更换主密码或恢复后盐值已刷新，旧绑定文件自然失效
             pass
 
     def _transfer_path(self, path):
@@ -299,7 +487,7 @@ class VaultStore:
         current = self.encrypted()
         verified = _unlock(replacement, password)
         try:
-            # Restoration starts a fresh key generation, so an older device pairing cannot revive.
+            # 恢复时重新生成盐值，避免旧设备 PIN 绑定被复用
             salt = os.urandom(SALT_SIZE)
             refreshed = _seal(_derive(password, salt), salt, verified.data)
             saved = self._replace(current, refreshed, recover=current is not None)

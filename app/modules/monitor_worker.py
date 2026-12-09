@@ -1,15 +1,18 @@
 from collections import OrderedDict
 import logging
 import os
+import sys
 import time
 
 import psutil
 
 from PySide6.QtCore import QObject, QTimer, Signal, Slot
 from PySide6.QtGui import QImage
-import pywintypes
-import win32file
-import win32gui
+
+if sys.platform == "win32":
+    import pywintypes
+    import win32file
+    import win32gui
 
 from app.core.settings import Settings
 from app.modules.metrics import CpuAlert, MetricsSampler
@@ -34,6 +37,7 @@ class MonitorWorker(QObject):
         self.actions = None
         self.alerts = CpuAlert()
         self.icons = OrderedDict()
+        self._fixed_drives: dict[str, bool] = {}
         self.next_metrics = 0.0
         self.next_processes = 0.0
         self.timer = QTimer(self, singleShot=True)
@@ -103,9 +107,13 @@ class MonitorWorker(QObject):
         self.timer.start(max(100, int((min(deadlines) - after) * 1000)))
 
     def _sample_icons(self, groups):
+        if sys.platform != "win32":
+            # macOS 应用图标在 ProcessPage 主线程懒加载，跳过无效排序
+            return {}
         result = {}
-        budget = 6
-        priority = sorted(groups, key=lambda group: group.cpu or 0, reverse=True)
+        budget = 10
+        # 首次采样 CPU 尚为空时，按内存降序优先提取常见大软件图标
+        priority = sorted(groups, key=lambda group: (group.cpu or 0, group.rss or 0), reverse=True)
         for group in priority:
             path = group.root.path
             if not path:
@@ -121,11 +129,24 @@ class MonitorWorker(QObject):
             self.icons.popitem(last=False)
         return result
 
-    @staticmethod
-    def _load_icon(path):
+    def _is_fixed_drive(self, drive: str) -> bool:
+        key = drive.casefold()
+        cached = self._fixed_drives.get(key)
+        if cached is not None:
+            return cached
+        try:
+            fixed = bool(drive) and not drive.startswith("\\\\") and win32file.GetDriveType(drive + "\\") == win32file.DRIVE_FIXED
+        except (OSError, pywintypes.error):
+            fixed = False
+        self._fixed_drives[key] = fixed
+        return fixed
+
+    def _load_icon(self, path):
+        if sys.platform != "win32":
+            return None
         drive, _ = os.path.splitdrive(path)
         try:
-            if not drive or drive.startswith("\\\\") or win32file.GetDriveType(drive + "\\") != win32file.DRIVE_FIXED:
+            if not self._is_fixed_drive(drive):
                 return None
             large, small = win32gui.ExtractIconEx(path, 0, 1)
             try:

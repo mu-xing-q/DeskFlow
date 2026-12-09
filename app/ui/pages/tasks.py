@@ -1,16 +1,17 @@
-from PySide6.QtCore import QDateTime, Qt, Signal
+from PySide6.QtCore import QDateTime, QEvent, Qt, Signal
 from PySide6.QtWidgets import (
-    QCheckBox, QDateTimeEdit, QDialog, QFormLayout, QHBoxLayout, QLineEdit, QTreeWidget,
-    QTreeWidgetItem, QVBoxLayout, QWidget, QHeaderView,
+    QCheckBox, QDateTimeEdit, QDialog, QFormLayout, QFrame, QHBoxLayout, QHeaderView,
+    QLineEdit, QTreeWidget, QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 from app.modules.workspace_data import day_bounds, display_time
-from app.ui.components import button, label
+from app.ui.components import SegmentedBar, button, label
+from app.ui.delegates import META_ROLE, TaskRowDelegate
 from app.ui.workspace_widgets import FAILED, ITEM_ID, choice, confirm, perform
 
 
 PRIORITIES = (("低", 0), ("普通", 1), ("高", 2))
-FILTERS = (("未完成", "all"), ("今日", "today"), ("未来七天", "soon"), ("已逾期", "overdue"), ("已完成归档", "done"))
+FILTERS = (("未完成", "all"), ("今日", "today"), ("未来七天", "soon"), ("已逾期", "overdue"), ("已完成", "done"))
 
 
 class TaskEditor(QDialog):
@@ -19,10 +20,14 @@ class TaskEditor(QDialog):
         self.data = repository
         self.row = row or {}
         self.setWindowTitle("编辑待办" if row else "新建待办")
-        self.resize(445, 245)
+        self.resize(460, 270)
         layout = QVBoxLayout(self)
+        layout.setContentsMargins(22, 20, 22, 18)
+        layout.setSpacing(14)
         form = QFormLayout()
+        form.setSpacing(12)
         self.title_input = QLineEdit(self.row.get("title", ""))
+        self.title_input.setPlaceholderText("输入待办事项标题")
         form.addRow("待办", self.title_input)
         self.priority = choice(PRIORITIES)
         self.priority.setCurrentIndex(self.row.get("priority", 1))
@@ -84,38 +89,75 @@ class TasksPage(QWidget):
         self.rows = {}
         body = QVBoxLayout(self)
         body.setContentsMargins(0, 0, 0, 0)
-        top = QHBoxLayout()
-        self.quick = QLineEdit(placeholderText="输入待办，按 Enter 快速添加")
+        body.setSpacing(12)
+
+        # 顶部悬浮感大圆角快速录入栏
+        quick_bar = QFrame(self, objectName="QuickAddBar")
+        top = QHBoxLayout(quick_bar)
+        top.setContentsMargins(14, 7, 8, 7)
+        top.setSpacing(8)
+        plus = label("＋", "date", parent=quick_bar)
+        plus.setFixedWidth(18)
+        plus.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        top.addWidget(plus)
+        self.quick = QLineEdit(placeholderText="添加一条新待办，按 Enter 立即保存…")
+        self.quick.setProperty("role", "borderless")
         self.quick.returnPressed.connect(self.quick_add)
         top.addWidget(self.quick, 1)
-        add = button("添加", "primary", self)
-        add.clicked.connect(self.quick_add)
-        top.addWidget(add)
-        detail = button("设置日期与提醒", "secondary", self)
+
+        # 快捷日期小胶囊（不用每次设日期都弹窗翻日历）
+        self.quick_today = QCheckBox("今天", quick_bar)
+        self.quick_today.setProperty("role", "chip")
+        self.quick_today.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.quick_tomorrow = QCheckBox("明天", quick_bar)
+        self.quick_tomorrow.setProperty("role", "chip")
+        self.quick_tomorrow.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.quick_today.toggled.connect(lambda on: self.quick_tomorrow.setChecked(False) if on else None)
+        self.quick_tomorrow.toggled.connect(lambda on: self.quick_today.setChecked(False) if on else None)
+        top.addWidget(self.quick_today)
+        top.addWidget(self.quick_tomorrow)
+
+        detail = button("更多时间", "ghost", quick_bar)
         detail.clicked.connect(lambda: self.edit(None))
         top.addWidget(detail)
-        body.addLayout(top)
+        add = button("添加", "primary", quick_bar)
+        add.clicked.connect(self.quick_add)
+        top.addWidget(add)
+        body.addWidget(quick_bar)
+
+        # 分段胶囊筛选条（与隐藏的 self.mode 双向同步，保证 API 与测试兼容）
         line = QHBoxLayout()
-        self.mode = choice(FILTERS)
-        self.mode.currentIndexChanged.connect(self.refresh)
-        line.addWidget(self.mode)
+        self.mode = choice(FILTERS, self)
+        self.mode.hide()
+        self.mode_bar = SegmentedBar(tuple(title for title, _ in FILTERS), self)
+        self.mode_bar.changed.connect(self.mode.setCurrentIndex)
+        self.mode.currentIndexChanged.connect(self._on_mode_changed)
+        line.addWidget(self.mode_bar)
         line.addStretch()
         self.status = label("", "muted", wrap=True)
         line.addWidget(self.status)
         body.addLayout(line)
 
-        self.list = QTreeWidget()
+        # Things 3 风格单列清单（保留 QTreeWidget 以兼容既有契约）
+        self.list = QTreeWidget(self)
+        self.list.setProperty("role", "modernList")
+        self.list.setColumnCount(1)
+        self.list.setHeaderHidden(True)
         self.list.setRootIsDecorated(False)
-        self.list.setHeaderLabels(("待办", "优先级", "截止时间", "提醒时间"))
-        self.list.header().setStretchLastSection(False)
+        self.list.setIndentation(0)
+        self.list.setAlternatingRowColors(False)
+        self.list.setMouseTracking(True)
+        self.list.setVerticalScrollMode(QTreeWidget.ScrollMode.ScrollPerPixel)
         self.list.header().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        for column, width in ((1, 64), (2, 128), (3, 128)):
-            self.list.setColumnWidth(column, width)
-        self.list.setMinimumHeight(260)
-        self.list.setAlternatingRowColors(True)
+        self.list.setMinimumHeight(280)
+        self.delegate = TaskRowDelegate(self.list)
+        self.list.setItemDelegate(self.delegate)
+        self.list.viewport().installEventFilter(self)
         self.list.itemDoubleClicked.connect(lambda *_: self.edit(self.selected()))
         body.addWidget(self.list, 1)
+
         actions = QHBoxLayout()
+        actions.setSpacing(8)
         self.complete_button = button("标记完成", "primary", self)
         self.complete_button.clicked.connect(self.toggle_done)
         actions.addWidget(self.complete_button)
@@ -126,9 +168,39 @@ class TasksPage(QWidget):
         self.delete_button.clicked.connect(self.remove)
         actions.addWidget(self.delete_button)
         actions.addStretch()
+        actions.addWidget(label("点击左侧圆圈直接完成  ·  双击编辑详情", "muted"))
         body.addLayout(actions)
+
         self.list.currentItemChanged.connect(self.update_actions)
         self.update_actions()
+
+    def set_theme(self, theme):
+        self.delegate.theme = theme
+        self.list.viewport().update()
+
+    def _on_mode_changed(self, index: int):
+        self.mode_bar.set_index(index)
+        self.refresh()
+
+    def eventFilter(self, watched, event):
+        if watched is self.list.viewport():
+            if event.type() == QEvent.Type.MouseMove:
+                pos = event.position().toPoint()
+                index = self.list.indexAt(pos)
+                over_check = index.isValid() and TaskRowDelegate.check_hit_rect(self.list.visualRect(index)).contains(pos)
+                self.list.viewport().setCursor(
+                    Qt.CursorShape.PointingHandCursor if over_check else Qt.CursorShape.ArrowCursor
+                )
+            elif event.type() == QEvent.Type.MouseButtonRelease and event.button() == Qt.MouseButton.LeftButton:
+                pos = event.position().toPoint()
+                index = self.list.indexAt(pos)
+                if index.isValid() and TaskRowDelegate.check_hit_rect(self.list.visualRect(index)).contains(pos):
+                    item = self.list.itemFromIndex(index)
+                    if item is not None:
+                        self.list.setCurrentItem(item)
+                        self.toggle_done()
+                        return True
+        return super().eventFilter(watched, event)
 
     def refresh(self):
         current = self.selected()
@@ -142,12 +214,15 @@ class TasksPage(QWidget):
         self.rows = {row["id"]: row for row in rows}
         self.list.clear()
         for row in rows:
-            item = QTreeWidgetItem((
-                row["title"], PRIORITIES[row["priority"]][0], display_time(row["due_at"]),
-                display_time(row["remind_at"]),
-            ))
+            item = QTreeWidgetItem((row["title"],))
             item.setData(0, ITEM_ID, row["id"])
-            item.setToolTip(0, row["title"])
+            item.setData(0, META_ROLE, dict(row))
+            tip_parts = [row["title"], f"优先级：{PRIORITIES[row['priority']][0]}"]
+            if row["due_at"]:
+                tip_parts.append(f"截止：{display_time(row['due_at'])}")
+            if row["remind_at"]:
+                tip_parts.append(f"提醒：{display_time(row['remind_at'])}")
+            item.setToolTip(0, "\n".join(tip_parts))
             self.list.addTopLevelItem(item)
             if current and current["id"] == row["id"]:
                 self.list.setCurrentItem(item)
@@ -165,11 +240,20 @@ class TasksPage(QWidget):
             control.setEnabled(row is not None)
 
     def quick_add(self):
-        due = day_bounds()[1] - 60 if self.mode.currentData() == "today" else None
+        _start, tomorrow, _following = day_bounds()
+        in_today = self.mode.currentData() == "today"
+        if self.quick_tomorrow.isChecked():
+            due = tomorrow + 86400 - 60
+        elif in_today or self.quick_today.isChecked():
+            due = tomorrow - 60
+        else:
+            due = None
         result = perform(self.status, self.data.save_task, title=self.quick.text(), due_at=due)
         if result is not FAILED:
             self.quick.clear()
-            self.mode.setCurrentIndex(1 if due is not None else 0)
+            self.quick_today.setChecked(False)
+            self.quick_tomorrow.setChecked(False)
+            self.mode.setCurrentIndex(1 if in_today else 0)
             self.refresh()
             self.changed.emit()
 
