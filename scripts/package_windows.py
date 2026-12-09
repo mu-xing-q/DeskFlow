@@ -2,7 +2,6 @@
 
 from importlib.metadata import distribution
 from pathlib import Path
-import os
 import shutil
 import subprocess
 import sys
@@ -15,18 +14,10 @@ OUTPUT = ROOT / "dist" / "DeskFlow"
 
 def make_icon():
     sys.path.insert(0, str(ROOT))
-    from PySide6.QtCore import QSize
-    from PySide6.QtWidgets import QApplication
-    from app.ui.icons import icon
-    from app.ui.theme import LIGHT
+    from app.ui.app_icon import write_app_icon
 
-    os.environ["QT_QPA_PLATFORM"] = "offscreen"
-    app = QApplication([])
-    path = BUILD / "deskflow.ico"
-    if not icon("brand", "#FFFFFF", 128, LIGHT.action).pixmap(QSize(128, 128)).save(str(path), "ICO"):
-        raise RuntimeError("Could not render the executable icon")
-    app.quit()
-    os.environ.pop("QT_QPA_PLATFORM", None)
+    path = BUILD / "DeskFlow-mushroom.ico"
+    write_app_icon(path)
     return path
 
 
@@ -87,6 +78,7 @@ def main():
         str(ROOT / "main.py"),
     ], cwd=ROOT, check=True)
     copy_notices()
+    shutil.copyfile(icon, OUTPUT / icon.name)
     print(OUTPUT / "DeskFlow.exe")
 
 

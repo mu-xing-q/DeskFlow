@@ -1,8 +1,10 @@
 from dataclasses import replace
 import logging
+from pathlib import Path
 import sqlite3
 import sys
 
+import pywintypes
 from PySide6.QtCore import QObject, QThread, QTimer, Qt, QUrl, Signal, Slot
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import QApplication, QMessageBox, QSystemTrayIcon
@@ -14,11 +16,12 @@ from app.core.hotkeys import HotkeyError
 from app.core.instance import InstanceGate
 from app.core.paths import AppPaths
 from app.core.settings import Settings, SettingsStore
+from app.core.windows_shell import clear_window_identity, set_process_identity, set_window_identity
 from app.database.workspace import WorkspaceError, initialize_workspace
 from app.modules.monitor_worker import MonitorWorker
 from app.modules.workspace_data import WorkspaceData
+from app.ui.app_icon import app_icon, write_app_icon
 from app.ui.desktop_actions import DesktopActions
-from app.ui.icons import icon
 from app.ui.pet import DesktopPet
 from app.ui.theme import DARK, LIGHT, apply_theme
 from app.ui.tray import TrayIcon
@@ -39,7 +42,7 @@ class DeskFlow(QObject):
         initialize_workspace(paths.workspace)
         self.workspace = WorkspaceData(paths.workspace)
         app.setStyle("Fusion")
-        app.setWindowIcon(icon("brand", "#FFFFFF", 32, LIGHT.action))
+        app.setWindowIcon(app_icon())
         self.window = MainWindow(self.settings, paths.root, self.workspace)
         self.window.apply_saved_geometry(self.settings.window_geometry)
         self.window.settings_page.save_requested.connect(self.save_settings)
@@ -65,6 +68,7 @@ class DeskFlow(QObject):
         self.images = {}
         self.sampling_failed = False
         self.last_monitor_config = None
+        self.taskbar_window = None
         self.monitor_thread = QThread(self)
         self.monitor_worker = MonitorWorker(self.settings)
         self.monitor_worker.moveToThread(self.monitor_thread)
@@ -89,6 +93,7 @@ class DeskFlow(QObject):
         self.window.geometry_changed.connect(self.schedule_geometry_save)
         self.window.view_changed.connect(self.update_view)
         app.aboutToQuit.connect(self.save_window_geometry)
+        app.aboutToQuit.connect(self.clear_taskbar)
         app.aboutToQuit.connect(self.desktop.stop)
         app.aboutToQuit.connect(self.vault.shutdown)
         app.aboutToQuit.connect(self.stop_monitor)
@@ -98,6 +103,17 @@ class DeskFlow(QObject):
         self.refresh_theme()
 
     def show(self, *, background=False) -> None:
+        hwnd = int(self.window.winId())
+        try:
+            icon_path = Path(sys.executable)
+            if not getattr(sys, "frozen", False):
+                icon_path = self.paths.root / "cache" / f"deskflow-mushroom-{__version__}.ico"
+                if not icon_path.is_file():
+                    write_app_icon(icon_path)
+            set_window_identity(hwnd, icon_path)
+            self.taskbar_window = hwnd
+        except (OSError, pywintypes.com_error) as error:
+            logging.getLogger(__name__).warning("Taskbar identity could not be set (%s)", type(error).__name__)
         if not self.monitor_thread.isRunning():
             self.monitor_thread.start()
         self.tray.show()
@@ -108,6 +124,12 @@ class DeskFlow(QObject):
         self.update_view()
         self.pet.setVisible(self.settings.pet_visible)
         self.workspace_session.start()
+
+    @Slot()
+    def clear_taskbar(self):
+        if self.taskbar_window is not None:
+            clear_window_identity(self.taskbar_window)
+            self.taskbar_window = None
 
     @Slot()
     def stop_monitor(self):
@@ -347,6 +369,10 @@ def _show_startup_error(text: str) -> None:
 
 
 def run() -> int:
+    try:
+        set_process_identity()
+    except OSError:
+        logging.getLogger(__name__).warning("Process identity could not be set")
     background = "--background" in sys.argv[1:]
     app = QApplication([value for value in sys.argv if value != "--background"])
     app.setApplicationName("DeskFlow")

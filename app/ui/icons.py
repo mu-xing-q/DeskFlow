@@ -71,10 +71,6 @@ def draw_icon(painter: QPainter, name: str) -> None:
     elif name == "clock":
         painter.drawEllipse(QRectF(3, 3, 18, 18))
         _lines(painter, ((12, 7), (12, 12), (15, 14)))
-    elif name == "brand":
-        _lines(painter, ((4, 9), (9, 9), (12, 5), (20, 5)))
-        _lines(painter, ((4, 15), (9, 15), (12, 11), (20, 11)))
-        painter.drawLine(4, 20, 14, 20)
 
 
 def rounded_pen(color: QColor, width: float) -> QPen:
@@ -85,7 +81,7 @@ def rounded_pen(color: QColor, width: float) -> QPen:
     return pen
 
 
-def icon(name: str, color: str, size: int = 24, background: str | None = None) -> QIcon:
+def icon(name: str, color: str, size: int = 24) -> QIcon:
     result = QIcon()
     for scale in (1, 2):
         pixmap = QPixmap(size * scale, size * scale)
@@ -94,13 +90,6 @@ def icon(name: str, color: str, size: int = 24, background: str | None = None) -
         painter = QPainter(pixmap)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         painter.scale(size / 24, size / 24)
-        if background:
-            painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(QColor(background))
-            painter.drawRoundedRect(QRectF(0, 0, 24, 24), 5, 5)
-            painter.translate(2.5, 2.5)
-            painter.scale(19 / 24, 19 / 24)
-            painter.setBrush(Qt.BrushStyle.NoBrush)
         painter.setPen(rounded_pen(QColor(color), 1.7))
         draw_icon(painter, name)
         painter.end()

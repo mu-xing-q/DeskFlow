@@ -137,8 +137,7 @@ class MainWindow(QMainWindow):
 
     def set_theme(self, theme: Theme) -> None:
         self.theme = theme
-        brand_icon = icon("brand", "#FFFFFF", 33, theme.action)
-        self.brand.setPixmap(brand_icon.pixmap(QSize(33, 33), self.brand.devicePixelRatioF()))
+        self.brand.setPixmap(self.windowIcon().pixmap(QSize(33, 33), self.brand.devicePixelRatioF()))
         self.dashboard.set_theme(theme)
         self.monitor_page.set_theme(theme)
         self.process_page.set_theme(theme)

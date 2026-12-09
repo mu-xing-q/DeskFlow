@@ -4,6 +4,7 @@ import sqlite3
 import time
 
 import win32gui
+from win32com.propsys import propsys, pscon
 from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
@@ -16,6 +17,7 @@ from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 from app.core.application import DeskFlow
 from app.core.paths import AppPaths
 from app.core.settings import PAGES, Settings, SettingsStore
+from app.core.windows_shell import APP_USER_MODEL_ID, launch_command
 from app.modules.workspace_data import day_bounds, timestamp
 from app.ui.pages.vault_editor import MasterDialog, RecordEditor
 from app.ui.pet import EDGE_MARGIN, DesktopPet, PetSizeDialog
@@ -78,7 +80,8 @@ class WorkbenchTests(unittest.TestCase):
         page.startup.setCurrentIndex(page.startup.findData("launcher"))
         page.close_to_tray.setChecked(False)
         page._save()
-        expected = Settings(theme="dark", startup_page="launcher", close_to_tray=False)
+        expected = Settings(theme="dark", startup_page="launcher", close_to_tray=False,
+                            window_geometry=window.settings.window_geometry)
         self.assertEqual(SettingsStore(self.paths.settings).load(), expected)
         self.assertEqual(window.settings, expected)
         self.assertEqual(window.theme, DARK)
@@ -96,6 +99,20 @@ class WorkbenchTests(unittest.TestCase):
         self.addCleanup(restored.deleteLater)
         restored.apply_saved_geometry(saved)
         self.assertEqual(restored.geometry(), expected)
+
+    def test_source_window_advertises_deskflow_taskbar_identity(self):
+        window = self.flow.window
+        store = propsys.SHGetPropertyStoreForWindow(int(window.winId()))
+        self.assertEqual(store.GetValue(pscon.PKEY_AppUserModel_ID).GetValue(), APP_USER_MODEL_ID)
+        self.assertEqual(store.GetValue(pscon.PKEY_AppUserModel_RelaunchCommand).GetValue(), launch_command())
+        resource = store.GetValue(pscon.PKEY_AppUserModel_RelaunchIconResource).GetValue()
+        icon_path, index = resource.rsplit(",", 1)
+        self.assertEqual(index, "0")
+        self.assertEqual(Path(icon_path).parent, self.paths.root / "cache")
+        self.assertTrue(Path(icon_path).is_file())
+        self.assertEqual(self.flow.tray.icon().cacheKey(), window.windowIcon().cacheKey())
+        self.flow.clear_taskbar()
+        self.assertIsNone(store.GetValue(pscon.PKEY_AppUserModel_ID).GetValue())
 
     def test_live_page_filter_and_pause(self):
         window = self.flow.window
@@ -215,6 +232,7 @@ class WorkbenchTests(unittest.TestCase):
     def test_pet_size_preview_cancel_and_save(self):
         pet = self.flow.pet
         original = pet.geometry()
+        initial_preferences = SettingsStore(self.paths.settings).load()
         previews = []
         action = next(item for item in pet.menu.actions() if item.text() == "调整大小…")
 
@@ -231,7 +249,9 @@ class WorkbenchTests(unittest.TestCase):
         action.trigger()
         self.assertEqual(previews, [(ART_WIDTH * 157 // 100, 157, 100)])
         self.assertEqual(pet.geometry(), original)
-        self.assertFalse(self.paths.settings.exists())
+        after_cancel = SettingsStore(self.paths.settings).load()
+        self.assertEqual(after_cancel.pet_size, initial_preferences.pet_size)
+        self.assertEqual(after_cancel.pet_position, initial_preferences.pet_position)
 
         QTimer.singleShot(0, lambda: preview(137, True))
         action.trigger()
