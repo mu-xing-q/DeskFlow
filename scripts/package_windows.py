@@ -73,6 +73,7 @@ def main():
     metadata = version_file()
     subprocess.run([
         sys.executable, "-m", "PyInstaller", "--noconfirm", "--onedir", "--windowed",
+        "--hidden-import", "win32timezone",
         "--name", "DeskFlow", "--distpath", str(OUTPUT.parent), "--workpath", str(BUILD / "work"),
         "--specpath", str(BUILD), "--icon", str(icon), "--version-file", str(metadata),
         str(ROOT / "main.py"),

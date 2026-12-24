@@ -28,6 +28,10 @@ class AppPaths:
         return self.root / "config" / "settings.json"
 
     @property
+    def browsers(self) -> Path:
+        return self.root / "config" / "browsers.json"
+
+    @property
     def workspace(self) -> Path:
         return self.root / "data" / "workspace.db"
 

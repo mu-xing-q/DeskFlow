@@ -2,8 +2,7 @@ from pathlib import Path
 import sys
 from urllib.parse import urlsplit
 
-from PySide6.QtCore import QSignalBlocker, Qt, QTimer, QUrl, Signal
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtCore import QSignalBlocker, Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView, QCheckBox, QDialog, QFileDialog, QFormLayout, QHBoxLayout,
     QLineEdit, QListWidget, QPlainTextEdit, QVBoxLayout, QWidget,
@@ -16,24 +15,25 @@ from app.ui.components import SegmentedBar, button, label
 from app.ui.delegates import LauncherRowDelegate, META_ROLE
 from app.ui.icons import icon
 from app.ui.workspace_widgets import (
-    Categories, FAILED, ITEM_ID, choice, confirm, perform, row_item, set_categories,
+    BrowserChoice, Categories, FAILED, ITEM_ID, choice, confirm, open_website, perform, row_item, set_categories,
 )
 
 
 class ShortcutEditor(QDialog):
-    def __init__(self, row, repository, parent):
+    def __init__(self, row, repository, parent, *, browser_config=None):
         super().__init__(parent)
         self.data = repository
         self.row = row or {}
         self.setWindowTitle("编辑快捷入口" if row else "新建快捷入口")
         self.resize(550, 410)
         body = QVBoxLayout(self)
-        form = QFormLayout()
+        self.form = QFormLayout()
         self.title = QLineEdit(self.row.get("title", ""))
         self.kind = choice(tuple((title, key) for key, title in KINDS.items()))
         self.kind.setCurrentIndex(self.kind.findData(self.row.get("kind", "website")))
         self.category = choice((("未分类", None),))
         self.target = QLineEdit(self.row.get("target", ""))
+        self.browser = BrowserChoice(self.row.get("browser", ""), self, config=browser_config)
         self.browse = button("选择…", "secondary", self)
         self.browse.clicked.connect(self.browse_target)
         target = QHBoxLayout()
@@ -47,10 +47,11 @@ class ShortcutEditor(QDialog):
         self.tags.setPlaceholderText("用逗号分隔")
         for title, field in (
             ("名称", self.title), ("类型", self.kind), ("地址或路径", target),
-            ("参数", self.args), ("分类", self.category), ("标签", self.tags), ("用途", self.description),
+            ("打开浏览器", self.browser), ("参数", self.args),
+            ("分类", self.category), ("标签", self.tags), ("用途", self.description),
         ):
-            form.addRow(title, field)
-        body.addLayout(form)
+            self.form.addRow(title, field)
+        body.addLayout(self.form)
         flags = QHBoxLayout()
         self.favorite = QCheckBox("收藏")
         self.favorite.setChecked(bool(self.row.get("favorite")))
@@ -82,6 +83,7 @@ class ShortcutEditor(QDialog):
         kind = self.kind.currentData()
         self.browse.setEnabled(kind != "website")
         self.args.setEnabled(kind == "command")
+        self.form.setRowVisible(self.browser, kind == "website")
         self.target.setPlaceholderText("https://example.com" if kind == "website" else "本地绝对路径")
 
     def browse_target(self):
@@ -126,6 +128,7 @@ class ShortcutEditor(QDialog):
             arguments=self.args.toPlainText() if kind == "command" else "",
             description=self.description.text(), tags=self.tags.text(), category_id=self.category.currentData(),
             favorite=self.favorite.isChecked(), pinned=self.pinned.isChecked(), shortcut_id=self.row.get("id"),
+            browser=self.browser.currentData() if kind == "website" else "",
         )
         if result is not FAILED:
             self.accept()
@@ -166,8 +169,9 @@ class ReorderList(QListWidget):
 class LauncherPage(QWidget):
     changed = Signal()
 
-    def __init__(self, repository, parent=None):
+    def __init__(self, repository, parent=None, *, browser_config=None):
         super().__init__(parent)
+        self.browser_config = browser_config
         self.data = repository
         self.rows = {}
         self.icons = {}
@@ -304,7 +308,7 @@ class LauncherPage(QWidget):
             control.setEnabled(self.selected() is not None)
 
     def edit(self, row):
-        editor = ShortcutEditor(row, self.data, self)
+        editor = ShortcutEditor(row, self.data, self, browser_config=self.browser_config)
         if editor.exec():
             self.refresh()
             self.changed.emit()
@@ -366,20 +370,20 @@ class LauncherPage(QWidget):
     def open_entry(self, row):
         if row is None:
             return True
-        target = perform(self.status, validate_target, row["kind"], row["target"])
-        if target is FAILED:
-            return False
-        if row["kind"] == "command" and not confirm(
-            self, "确认执行命令或脚本",
-            f"{row['title']}\n{target}\n{row['arguments']}", "执行",
-        ):
-            return True
         if row["kind"] == "website":
-            if not QDesktopServices.openUrl(QUrl(target)):
-                self.status.setText("无法打开网址。")
+            if perform(self.status, open_website, row["target"], row.get("browser", ""), self.browser_config) is FAILED:
                 return False
-        elif perform(self.status, windows_open, row["kind"], target, row["arguments"]) is FAILED:
-            return False
+        else:
+            target = perform(self.status, validate_target, row["kind"], row["target"])
+            if target is FAILED:
+                return False
+            if row["kind"] == "command" and not confirm(
+                self, "确认执行命令或脚本",
+                f"{row['title']}\n{target}\n{row['arguments']}", "执行",
+            ):
+                return True
+            if perform(self.status, windows_open, row["kind"], target, row["arguments"]) is FAILED:
+                return False
         if perform(self.status, self.data.mark_opened, row["id"]) is not FAILED:
             if self.isVisible():
                 self.refresh()

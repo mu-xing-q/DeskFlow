@@ -10,6 +10,7 @@ from PySide6.QtWidgets import (
 from app.security.vault_records import VaultError, new_record_id, normalize_tags, strong_password
 from app.security.vault_store import require_password, require_pin
 from app.ui.components import button, label
+from app.ui.workspace_widgets import BrowserChoice
 
 
 class VaultLine(QLineEdit):
@@ -79,6 +80,7 @@ class MasterDialog(QDialog):
             body.addWidget(label("验证一次主密码即可开启 Mac Touch ID 指纹解锁（导出备份仍需用主密码）。", "muted", wrap=True))
         form = QFormLayout()
         self.inputs = {}
+        self.browser = None
         for key, title in self.FIELDS[operation]:
             edit = VaultLine(parent=self)
             max_len = 4 if key.startswith("pin") else (64 if key in ("new", "check") else 256)
@@ -141,7 +143,7 @@ def actions(layout, dialog, action, connect):
 class RecordEditor(QDialog):
     copy_requested = Signal(str)
 
-    def __init__(self, parent, kind, description, row=None):
+    def __init__(self, parent, kind, description, row=None, *, browser_config=None):
         super().__init__(parent)
         self.kind = kind
         self.schema = description[1]
@@ -198,6 +200,9 @@ class RecordEditor(QDialog):
                 form.addRow(field.title, options)
             else:
                 form.addRow(field.title, edit)
+            if field.key == "url":
+                self.browser = BrowserChoice(self.original.get("browser", ""), self, config=browser_config)
+                form.addRow("打开浏览器", self.browser)
         flags = QHBoxLayout()
         self.favorite = QCheckBox("收藏")
         self.pinned = QCheckBox("置顶")
@@ -262,6 +267,8 @@ class RecordEditor(QDialog):
             "category": self.category.text().strip(), "tags": tags,
             "favorite": self.favorite.isChecked(), "pinned": self.pinned.isChecked(), "notified": notified,
         }
+        if self.browser is not None and self.browser.currentData():
+            self.value["browser"] = self.browser.currentData()
         self.accept()
 
     def wipe(self):

@@ -3,17 +3,15 @@ from pathlib import Path
 import logging
 import time
 
-from PySide6.QtCore import QEvent, QObject, QRunnable, QThreadPool, QTimer, QUrl, Qt, Signal, Slot
-from PySide6.QtGui import QDesktopServices
+from PySide6.QtCore import QEvent, QObject, QRunnable, QThreadPool, QTimer, Qt, Signal, Slot
 from PySide6.QtWidgets import QFileDialog, QSystemTrayIcon, QWidget
 
-from app.modules.shortcut_targets import validate_target
 from app.database.workspace import WorkspaceError
 from app.security.vault_records import VaultError, available_types, expired_unreported, new_record_id
 from app.security.vault_store import OpenVault, VaultStore
 from app.security.windows_guards import ProtectedClipboard, WindowsSessionGuard
 from app.ui.pages.vault_editor import MasterDialog, RecordEditor, TypeEditor
-from app.ui.workspace_widgets import confirm
+from app.ui.workspace_widgets import confirm, perform, open_website
 
 
 class VaultResult(QObject):
@@ -56,6 +54,7 @@ class VaultSession(QObject):
         self.window = window
         self.page = window.vault_page
         self.tray = tray
+        self.browser_config = paths.browsers
         self.store = VaultStore(paths.vault, paths.root / "backups")
         self.backup_marker = paths.root / "config" / "vault-last-backup.txt"
         self.state = None
@@ -401,7 +400,7 @@ class VaultSession(QObject):
         schema = available_types(self.state.data)
         if kind not in schema:
             return
-        dialog = RecordEditor(self.page, kind, schema[kind], row)
+        dialog = RecordEditor(self.page, kind, schema[kind], row, browser_config=self.browser_config)
         dialog.copy_requested.connect(self.copy_secret)
         result = self._dialog(dialog, lambda: dialog.value)
         if result is not None and self.state is not None:
@@ -440,16 +439,16 @@ class VaultSession(QObject):
                 break
 
     def open_website(self):
+        if self.state is None:
+            return
         row = self.state.data["records"].get(self.page.selected())
         if row is None:
             return
-        try:
-            target = validate_target("website", row["fields"].get("url", ""))
-        except WorkspaceError:
+        target = row["fields"].get("url", "")
+        if not target.strip():
             self.page.status.setText("此记录没有可打开的 HTTP 或 HTTPS 网址。")
             return
-        if not QDesktopServices.openUrl(QUrl(target)):
-            self.page.status.setText("无法打开网址。")
+        perform(self.page.status, open_website, target, row.get("browser", ""), self.browser_config)
 
     def export(self):
         name = self.store.backups / "DeskFlow-保险库.dfvault"

@@ -58,6 +58,7 @@ class Metrics:
     physical_cores: int | None
     logical_cores: int
     history: tuple[tuple[float, float | None, float], ...]
+    installed_memory: int | None = None
 
 
 @dataclass(frozen=True)
@@ -138,6 +139,33 @@ def _cpu_name() -> str:
     return platform.processor() or platform.machine() or "—"
 
 
+def _installed_memory_bytes() -> int | None:
+    if sys.platform == "win32":
+        import ctypes
+        from ctypes.wintypes import BOOL
+
+        try:
+            read = ctypes.WinDLL("kernel32").GetPhysicallyInstalledSystemMemory
+            read.argtypes = (ctypes.POINTER(ctypes.c_ulonglong),)
+            read.restype = BOOL
+            kibibytes = ctypes.c_ulonglong()
+            if read(ctypes.byref(kibibytes)) and kibibytes.value > 0:
+                return kibibytes.value * 1024
+        except (OSError, AttributeError):
+            pass
+    elif sys.platform == "darwin":
+        try:
+            capacity = int(subprocess.check_output(
+                ["/usr/sbin/sysctl", "-n", "hw.memsize"],
+                text=True, stderr=subprocess.DEVNULL, timeout=3,
+            ))
+            if capacity > 0:
+                return capacity
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+    return None
+
+
 def _volumes() -> tuple[Volume, ...]:
     result = []
     seen_mounts = set()
@@ -182,6 +210,7 @@ def device_rates(previous, current, elapsed: float):
 class MetricsSampler:
     def __init__(self):
         self.cpu_name = _cpu_name()
+        self.installed_memory = _installed_memory_bytes()
         self.physical = psutil.cpu_count(logical=False)
         self.logical = psutil.cpu_count() or 1
         self.boot_time = psutil.boot_time()
@@ -219,5 +248,5 @@ class MetricsSampler:
         return Metrics(
             occupancy, memory.percent, memory.total, memory.available, read, write, down, up,
             time.time() - self.boot_time, self.volumes, self.cpu_name,
-            self.physical, self.logical, tuple(self.history),
+            self.physical, self.logical, tuple(self.history), installed_memory=self.installed_memory,
         )

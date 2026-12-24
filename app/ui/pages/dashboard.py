@@ -1,10 +1,9 @@
 from datetime import datetime
 from math import cos, pi, sin
-import sys
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QPixmap
-from PySide6.QtWidgets import QFrame, QGridLayout, QHBoxLayout, QLabel, QVBoxLayout, QWidget
+from PySide6.QtWidgets import QFrame, QGridLayout, QHBoxLayout, QLabel, QSizePolicy, QVBoxLayout, QWidget
 
 from app.core.settings import PAGES
 from app.modules.metrics import format_bytes
@@ -14,8 +13,7 @@ from app.ui.skin_art import paint_hero_scene
 from app.ui.theme import LIGHT, Theme
 
 
-_DISK_LABEL = "C 盘可用空间" if sys.platform == "win32" else "系统盘可用空间"
-METRICS = (("cpu", "CPU 使用率"), ("memory", "内存使用率"), ("disk", _DISK_LABEL))
+METRICS = (("cpu", "CPU 使用率"), ("memory", "内存使用率"), ("disk", "可用空间"))
 LINKS = (
     ("notes", "整理备忘录与待办"),
     ("launcher", "集中管理网站与本地入口"),
@@ -113,6 +111,7 @@ class Dashboard(QWidget):
         self.tiles = {}
         self.link_buttons = []
         self.metric_values = {}
+        self.memory_capacity = None
         body = QVBoxLayout(self)
         body.setContentsMargins(0, 0, 0, 0)
         body.setSpacing(11)
@@ -138,6 +137,20 @@ class Dashboard(QWidget):
             details.addLayout(heading)
             self.metric_values[name] = label("—", "value")
             details.addWidget(self.metric_values[name])
+            if name == "cpu":
+                self.cpu_model = label("处理器型号 —", "muted", wrap=True, parent=frame)
+                policy = self.cpu_model.sizePolicy()
+                policy.setHorizontalPolicy(QSizePolicy.Policy.Ignored)
+                self.cpu_model.setSizePolicy(policy)
+                details.addWidget(self.cpu_model)
+            if name == "memory":
+                self.memory_usage = label("已用 —", "muted", parent=frame)
+                details.addWidget(self.memory_usage)
+            if name == "disk":
+                self.disk_capacity = label("—", "muted", parent=frame)
+                self.disk_capacity.setToolTip("所有本地磁盘的可用容量 / 总容量")
+                details.addWidget(self.disk_capacity)
+            details.addStretch()
             metrics.addWidget(frame, 1)
         body.addLayout(metrics)
 
@@ -293,20 +306,41 @@ class Dashboard(QWidget):
     def render_metrics(self, sample, status):
         self.metrics_state.setText(status)
         cpu, memory, disk = ("—",) * 3
+        disk_capacity = "—"
+        used = None
         if sample is not None:
             cpu = f"{sample.cpu:.1f}%" if sample.cpu is not None else "采样中"
             memory = f"{sample.memory:.1f}%"
-            if sys.platform == "win32":
-                volume = next(
-                    (item for item in sample.volumes if item.mount[:2].casefold() == "c:"), None
-                )
-            else:
-                volume = next(
-                    (item for item in sample.volumes if item.mount == "/"),
-                    sample.volumes[0] if sample.volumes else None,
-                )
-            if volume is not None:
-                disk = format_bytes(volume.free)
+            chip = " ".join(sample.cpu_name.split()) or "—"
+            text = "处理器型号 —" if chip == "—" else chip
+            if self.cpu_model.text() != text:
+                self.cpu_model.setText(text)
+                self.cpu_model.setToolTip(f"处理器型号 {chip}")
+                self.cpu_model.setAccessibleName(f"处理器型号 {chip}")
+            if sample.installed_memory is not None:
+                self.memory_capacity = ("已安装", sample.installed_memory)
+            elif sample.total_memory > 0:
+                self.memory_capacity = ("系统可用总量", sample.total_memory)
+            if sample.total_memory > 0:
+                used = max(0, sample.total_memory - sample.available_memory)
+            volumes = [volume for volume in sample.volumes if 0 <= volume.free <= volume.total]
+            total = sum(volume.total for volume in volumes)
+            if total > 0:
+                free = sum(volume.free for volume in volumes)
+                disk = f"{free / total:.1%}"
+                disk_capacity = f"{format_bytes(free)} / {format_bytes(total)}"
+        if self.disk_capacity.text() != disk_capacity:
+            self.disk_capacity.setText(disk_capacity)
+        memory_usage = "已用 —"
+        memory_description = status
+        if self.memory_capacity is not None:
+            capacity_label, capacity = self.memory_capacity
+            memory_usage = f"已用 {format_bytes(used)} / {format_bytes(capacity)}"
+            memory_description = f"正在使用 {format_bytes(used)}，{capacity_label} {format_bytes(capacity)}"
+        if self.memory_usage.text() != memory_usage or self.memory_usage.toolTip() != memory_description:
+            self.memory_usage.setText(memory_usage)
+            self.memory_usage.setToolTip(memory_description)
+            self.memory_usage.setAccessibleName(memory_description)
         for key, text in (("cpu", cpu), ("memory", memory), ("disk", disk)):
             if self.metric_values[key].text() != text:
                 self.metric_values[key].setText(text)

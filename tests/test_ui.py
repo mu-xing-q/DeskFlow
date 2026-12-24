@@ -3,6 +3,7 @@ import re
 import sqlite3
 import sys
 import time
+from types import SimpleNamespace
 
 if sys.platform == "win32":
     import win32gui
@@ -20,7 +21,10 @@ from PySide6.QtWidgets import QApplication, QSystemTrayIcon
 from app.core.application import DeskFlow
 from app.core.paths import AppPaths
 from app.core.settings import PAGES, Settings, SettingsStore
+from app.modules.metrics import Volume
 from app.modules.workspace_data import day_bounds, timestamp
+from app.ui.pages.dashboard import Dashboard
+from app.ui.pages.launcher import ShortcutEditor
 from app.ui.pages.vault_editor import MasterDialog, RecordEditor
 from app.ui.pet import EDGE_MARGIN, DesktopPet, PetSizeDialog
 from app.ui.pet_art import ART_WIDTH
@@ -72,6 +76,39 @@ class WorkbenchTests(unittest.TestCase):
         self.assertTrue(link.rect().contains(arrow.geometry()))
         QTest.mouseClick(link, Qt.MouseButton.LeftButton)
         self.assertEqual(window.active_page, "notes")
+
+    def test_dashboard_shows_hardware_details_alongside_live_percentages(self):
+        dashboard = Dashboard()
+        self.addCleanup(dashboard.deleteLater)
+        self.assertEqual(dashboard.cpu_model.text(), "处理器型号 —")
+        self.assertEqual(dashboard.memory_usage.text(), "已用 —")
+        sample = SimpleNamespace(
+            cpu=23.0, memory=90.5, volumes=(
+                Volume("volume A", 50 * 1024**3, 100 * 1024**3),
+                Volume("volume B", 25 * 1024**3, 25 * 1024**3),
+            ), cpu_name="Example   Core Ultra 7 155H",
+            installed_memory=8 * 1024**3, total_memory=63 * 128 * 1024**2,
+            available_memory=768 * 1024**2,
+        )
+        dashboard.render_metrics(sample, "实时采样")
+        self.assertEqual(dashboard.metric_values["cpu"].text(), "23.0%")
+        self.assertEqual(dashboard.metric_values["memory"].text(), "90.5%")
+        self.assertEqual(dashboard.cpu_model.text(), "Example Core Ultra 7 155H")
+        self.assertEqual(dashboard.memory_usage.text(), "已用 7.1 GB / 8.0 GB")
+        self.assertIn("已安装 8.0 GB", dashboard.memory_usage.toolTip())
+        self.assertEqual(dashboard.metric_values["disk"].text(), "60.0%")
+        self.assertEqual(dashboard.disk_capacity.text(), "75.0 GB / 125.0 GB")
+        sample.installed_memory = None
+        dashboard.render_metrics(sample, "实时采样")
+        self.assertEqual(dashboard.memory_usage.text(), "已用 7.1 GB / 7.9 GB")
+        self.assertIn("系统可用总量 7.9 GB", dashboard.memory_usage.toolTip())
+        sample.installed_memory = 8 * 1024**3
+        dashboard.render_metrics(sample, "实时采样")
+        dashboard.render_metrics(None, "性能采集已暂停")
+        self.assertEqual(dashboard.metric_values["cpu"].text(), "—")
+        self.assertEqual(dashboard.cpu_model.text(), "Example Core Ultra 7 155H")
+        self.assertEqual(dashboard.memory_usage.text(), "已用 — / 8.0 GB")
+        self.assertEqual(dashboard.disk_capacity.text(), "—")
 
     def test_settings_controls_save_and_apply_theme(self):
         window = self.flow.window
@@ -387,6 +424,24 @@ class WorkbenchTests(unittest.TestCase):
         open_target.assert_called_once_with("command", row["target"], "-Example")
         self.assertEqual(self.flow.workspace.shortcuts(mode="recent")[0]["id"], row["id"])
 
+    def test_website_editor_routes_to_its_saved_browser(self):
+        page = self.flow.window.launcher_page
+        with patch("app.modules.browser_targets._browser_path", return_value=Path("fixture.exe")):
+            editor = ShortcutEditor(None, self.flow.workspace, page, browser_config=self.paths.browsers)
+        self.addCleanup(editor.deleteLater)
+        editor.target.setText("example.com/training")
+        editor.browser.setCurrentIndex(editor.browser.findData("edge"))
+        editor.favorite.setChecked(True)
+        editor.save()
+        row = self.flow.workspace.shortcuts(mode="favorite")[0]
+        self.assertEqual(row["browser"], "edge")
+        with patch("app.ui.workspace_widgets.open_in_browser") as launch:
+            self.assertTrue(page.open_entry(row))
+            launch.assert_called_once_with("edge", "https://example.com/training", self.paths.browsers)
+        with patch("app.ui.workspace_widgets.open_in_browser") as launch:
+            self.assertFalse(page.open_entry(dict(row, target="file:///secret.txt")))
+            launch.assert_not_called()
+
     def _wait_for_vault(self):
         session = self.flow.vault
         if session.job is None:
@@ -423,13 +478,19 @@ class WorkbenchTests(unittest.TestCase):
             if isinstance(dialog, RecordEditor):
                 dialog.title.setText("虚构保险库记录")
                 dialog.inputs["password"].setText("fake GUI secret")
+                dialog.inputs["url"].setText("https://example.com/login")
+                dialog.browser.setCurrentIndex(dialog.browser.findData("chrome"))
                 dialog.save()
 
         QTimer.singleShot(0, save_record)
-        page.action.emit("new")
+        with patch("app.modules.browser_targets._browser_path", return_value=Path("fixture.exe")):
+            page.action.emit("new")
         self._wait_for_vault()
         self.assertEqual(page.rows.topLevelItemCount(), 1)
         page.rows.setCurrentItem(page.rows.topLevelItem(0))
+        with patch("app.ui.workspace_widgets.open_in_browser") as launch:
+            session.open_website()
+            launch.assert_called_once_with("chrome", "https://example.com/login", self.paths.browsers)
         page.search.setText("虚构")
         observed = []
 

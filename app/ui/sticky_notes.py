@@ -3,20 +3,20 @@
 import json
 import logging
 import os
+from collections import defaultdict
 from pathlib import Path
 import sqlite3
 import sys
 from tempfile import NamedTemporaryFile
 
-from PySide6.QtCore import QPoint, QRect, QSignalBlocker, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QGuiApplication, QTextBlockFormat, QTextCursor
+from PySide6.QtCore import QPoint, QRect, QRectF, QSignalBlocker, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QGuiApplication, QPainter, QPen, QTextBlockFormat, QTextCursor
 from PySide6.QtWidgets import (
-    QFrame, QHBoxLayout, QLabel, QLineEdit, QPlainTextEdit, QPushButton,
-    QSizeGrip, QVBoxLayout, QWidget,
+    QApplication, QFrame, QHBoxLayout, QLabel, QLineEdit, QMenu, QPlainTextEdit, QPushButton,
+    QSizeGrip, QSizePolicy, QVBoxLayout, QWidget,
 )
 
 from app.database.workspace import WorkspaceError
-from app.ui.icons import icon
 from app.ui.skin_art import make_brand_pixmap
 from app.ui.theme import LIGHT, Theme
 
@@ -49,21 +49,54 @@ STICKY_PALETTES = {
     },
 }
 DEFAULT_COLOR = "cream"
+EDGE_SNAP_DISTANCE = 24
+BOOKMARK_WIDTH = 34
+BOOKMARK_HEIGHT = 112
+BOOKMARK_GAP = 4
+BOOKMARK_OPACITIES = (40, 60, 80, 100)
 
 
-def _clamp_geometry(x: int, y: int, w: int, h: int) -> QRect:
+def _screen_area(point: QPoint) -> QRect:
+    screen = QGuiApplication.screenAt(point) or QGuiApplication.primaryScreen()
+    return screen.availableGeometry() if screen else QRect(0, 0, 1280, 800)
+
+
+def _clamp_geometry(x: int, y: int, w: int, h: int, area: QRect | None = None) -> QRect:
     """将便利贴窗口限制在可见屏幕区域内，避免外接屏断开后飞出屏幕。"""
     w = max(230, min(680, int(w)))
     h = max(190, min(680, int(h)))
-    point = QPoint(int(x), int(y))
-    screen = QGuiApplication.screenAt(point + QPoint(w // 2, h // 2)) or QGuiApplication.primaryScreen()
-    if screen is None:
-        return QRect(point.x(), point.y(), w, h)
-    area = screen.availableGeometry()
+    if area is None:
+        area = _screen_area(QPoint(int(x) + w // 2, int(y) + h // 2))
     margin = 10
-    nx = max(area.left() + margin, min(point.x(), area.right() + 1 - w - margin))
-    ny = max(area.top() + margin, min(point.y(), area.bottom() + 1 - h - margin))
+    w = max(230, min(w, area.width() - 2 * margin))
+    h = max(190, min(h, area.height() - 2 * margin))
+    nx = max(area.left() + margin, min(int(x), area.right() + 1 - w - margin))
+    ny = max(area.top() + margin, min(int(y), area.bottom() + 1 - h - margin))
     return QRect(nx, ny, w, h)
+
+
+def layout_bookmarks(windows) -> None:
+    groups = defaultdict(list)
+    for window in windows:
+        if window.collapsed:
+            area = window.bookmark_area()
+            groups[(area.getRect(), window.edge)].append(window)
+    for (bounds, edge), bookmarks in groups.items():
+        area = QRect(*bounds)
+        bookmarks.sort(key=lambda item: (item.bookmark_y(), item.note_id))
+        count = len(bookmarks)
+        height = max(1, area.height() - 2 * BOOKMARK_GAP)
+        gap = min(BOOKMARK_GAP, max(0, height // count - 1))
+        length = max(1, min(BOOKMARK_HEIGHT, (height - (count - 1) * gap) // count))
+        stride = length + gap
+        next_y = area.top() + BOOKMARK_GAP
+        last_y = next_y + height - length
+        x = area.left() if edge == "left" else area.right() + 1 - BOOKMARK_WIDTH
+        for index, bookmark in enumerate(bookmarks):
+            limit = last_y - (count - 1 - index) * stride
+            y = max(next_y, min(bookmark.bookmark_y(), limit))
+            bookmark.place_bookmark(QRect(x, y, BOOKMARK_WIDTH, length))
+            next_y = y + stride
 
 
 class StickyStore:
@@ -93,6 +126,12 @@ class StickyStore:
             color = entry.get("color")
             if color not in STICKY_PALETTES:
                 color = DEFAULT_COLOR
+            edge = entry.get("edge")
+            if edge not in ("left", "right"):
+                edge = None
+            opacity = entry.get("bookmark_opacity")
+            if type(opacity) is not int or opacity not in BOOKMARK_OPACITIES:
+                opacity = 100
             result.append({
                 "note_id": note_id,
                 "x": int(entry.get("x", 180)) if isinstance(entry.get("x"), (int, float)) else 180,
@@ -101,6 +140,10 @@ class StickyStore:
                 "h": int(entry.get("h", 265)) if isinstance(entry.get("h"), (int, float)) else 265,
                 "color": color,
                 "pinned": bool(entry.get("pinned", True)),
+                "edge": edge,
+                "collapsed": edge is not None and entry.get("collapsed") is True,
+                "bookmark_top": entry.get("bookmark_top") if type(entry.get("bookmark_top")) is int else None,
+                "bookmark_opacity": opacity,
             })
         return result[:24]
 
@@ -124,6 +167,75 @@ class StickyStore:
                 temporary.unlink(missing_ok=True)
 
 
+class StickyBookmark(QPushButton):
+    def __init__(self, note):
+        super().__init__(note)
+        self.note = note
+        self.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
+        self.drag_start: QPoint | None = None
+        self.start_y = 0
+        self.dragging = False
+
+    def update_title(self, title: str) -> None:
+        self.setText(title)
+        self.setToolTip(f"{title}\n点击展开，按住上下拖动")
+        self.setAccessibleName(f"展开便利贴：{title}")
+
+    def mousePressEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.drag_start = event.globalPosition().toPoint()
+            self.start_y = self.note.y()
+            self.dragging = False
+        super().mousePressEvent(event)
+
+    def mouseMoveEvent(self, event) -> None:
+        if self.drag_start is not None:
+            delta_y = event.globalPosition().toPoint().y() - self.drag_start.y()
+            if self.dragging or abs(delta_y) >= QApplication.startDragDistance():
+                self.dragging = True
+                self.setDown(False)
+                self.setCursor(Qt.CursorShape.SizeVerCursor)
+                self.note.move_bookmark(self.start_y + delta_y)
+                event.accept()
+                return
+        super().mouseMoveEvent(event)
+
+    def mouseReleaseEvent(self, event) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self.drag_start = None
+            if self.dragging:
+                self.dragging = False
+                self.setCursor(Qt.CursorShape.PointingHandCursor)
+                self.note.save_bookmark_position()
+                event.accept()
+                return
+        super().mouseReleaseEvent(event)
+
+    def paintEvent(self, event) -> None:
+        mode = "dark" if self.note.theme.is_dark else "light"
+        bg, active, border, text, _muted = STICKY_PALETTES[self.note.color][mode]
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(QPen(QColor(self.note.theme.accent if self.hasFocus() else border), 1))
+        painter.setBrush(QColor(active if self.underMouse() or self.isDown() else bg))
+        painter.drawRoundedRect(QRectF(self.rect()).adjusted(0.5, 0.5, -0.5, -0.5), 8, 8)
+
+        painter.setPen(QPen(QColor(text), 1.6))
+        cx = self.width() // 2
+        cy = 14 if self.height() >= 46 else self.height() // 2
+        direction = 1 if self.note.edge == "left" else -1
+        painter.drawLine(cx - 2 * direction, cy - 4, cx + 2 * direction, cy)
+        painter.drawLine(cx + 2 * direction, cy, cx - 2 * direction, cy + 4)
+
+        space = self.height() - 30
+        if space >= 14:
+            title = self.fontMetrics().elidedText(self.text(), Qt.TextElideMode.ElideRight, space)
+            painter.translate(self.width() / 2, 23)
+            painter.rotate(90)
+            painter.drawText(QRectF(0, -11, space, 22), Qt.AlignmentFlag.AlignVCenter, title)
+
+
 class StickyNoteWindow(QWidget):
     """单张可编辑桌面便利贴窗口。"""
 
@@ -142,6 +254,10 @@ class StickyNoteWindow(QWidget):
         color: str = DEFAULT_COLOR,
         pinned: bool = True,
         geometry: QRect | None = None,
+        edge: str | None = None,
+        collapsed: bool = False,
+        bookmark_top: int | None = None,
+        bookmark_opacity: int = 100,
     ):
         flags = Qt.WindowType.Tool | Qt.WindowType.FramelessWindowHint
         if pinned:
@@ -157,6 +273,12 @@ class StickyNoteWindow(QWidget):
         self._drag_origin: QPoint | None = None
         self._window_origin = QPoint()
         self._closing_persist = True
+        self.edge = edge
+        self.collapsed = False
+        self._bookmark_top = bookmark_top
+        self.bookmark_opacity = bookmark_opacity
+        self._expanded_geometry = QRect()
+        self._expanded_maximum = self.maximumSize()
 
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_QuitOnClose, False)
@@ -165,23 +287,31 @@ class StickyNoteWindow(QWidget):
             self.setAttribute(Qt.WidgetAttribute.WA_MacAlwaysShowToolWindow, True)
         self.setMinimumSize(230, 190)
 
-        outer = QVBoxLayout(self)
-        outer.setContentsMargins(6, 6, 6, 6)
+        self.outer = QVBoxLayout(self)
+        self.outer.setContentsMargins(6, 6, 6, 6)
+        self.outer.setSpacing(0)
         self.shell = QFrame(self)
         self.shell.setObjectName("StickyShell")
         shell_layout = QVBoxLayout(self.shell)
         shell_layout.setContentsMargins(0, 0, 0, 0)
         shell_layout.setSpacing(0)
-        outer.addWidget(self.shell)
+        self.outer.addWidget(self.shell)
+        self.bookmark = StickyBookmark(self)
+        self.bookmark.clicked.connect(self.expand_bookmark)
+        self.bookmark.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.bookmark.customContextMenuRequested.connect(self.show_bookmark_options)
+        self.bookmark.hide()
+        self.outer.addWidget(self.bookmark)
 
         # 顶部彩色胶带拖动栏
         self.header = QFrame(self.shell)
         self.header.setObjectName("StickyHeader")
         self.header.setFixedHeight(34)
         self.header.setCursor(Qt.CursorShape.OpenHandCursor)
+        self.header.setToolTip("拖到屏幕左侧或右侧可收成书签")
         hbar = QHBoxLayout(self.header)
-        hbar.setContentsMargins(10, 0, 8, 0)
-        hbar.setSpacing(5)
+        hbar.setContentsMargins(7, 0, 6, 0)
+        hbar.setSpacing(3)
 
         self.badge = QLabel(self.header)
         self.badge.setFixedSize(18, 18)
@@ -215,7 +345,12 @@ class StickyNoteWindow(QWidget):
         self.open_btn.clicked.connect(self._open_in_main)
         hbar.addWidget(self.open_btn)
 
-        self.close_btn = self._tool_btn("×", "收起便利贴（不会删除原备忘录）")
+        self.collapse_btn = self._tool_btn("‹", "收成侧边书签")
+        self.collapse_btn.setAccessibleName("收成侧边书签")
+        self.collapse_btn.clicked.connect(lambda: self.collapse_to_bookmark())
+        hbar.addWidget(self.collapse_btn)
+
+        self.close_btn = self._tool_btn("×", "关闭便利贴（保留原备忘录）")
         self.close_btn.clicked.connect(lambda: self.dismiss(remove_from_persist=True))
         hbar.addWidget(self.close_btn)
         shell_layout.addWidget(self.header)
@@ -260,6 +395,8 @@ class StickyNoteWindow(QWidget):
             self.resize(300, 265)
         self.apply_theme(theme)
         self.reload_from_repo()
+        if collapsed and self.edge is not None:
+            self.collapse_to_bookmark()
 
     def _tool_btn(self, text: str, tip: str, *, checkable: bool = False) -> QPushButton:
         btn = QPushButton(text, self.header)
@@ -351,6 +488,7 @@ class StickyNoteWindow(QWidget):
             self.badge.setPixmap(pix)
         else:
             self.badge.setPixmap(self.windowIcon().pixmap(QSize(18, 18), dpr))
+        self.bookmark.update()
 
     def set_color(self, color: str) -> None:
         if color in STICKY_PALETTES and color != self.color:
@@ -394,6 +532,7 @@ class StickyNoteWindow(QWidget):
                     self.body_edit.setPlainText(body)
                     self._apply_line_height()
             self.setWindowTitle(title or "DeskFlow 便利贴")
+            self.bookmark.update_title(title or "未命名备忘录")
         finally:
             self.loading = False
 
@@ -427,7 +566,9 @@ class StickyNoteWindow(QWidget):
             self.save_timer.start(2500)
             return False
         self.dirty = False
-        self.setWindowTitle(self.title_edit.text().strip() or "未命名备忘录")
+        title = self.title_edit.text().strip() or "未命名备忘录"
+        self.setWindowTitle(title)
+        self.bookmark.update_title(title)
         self.status_label.setText("已自动保存")
         self.saved.emit(self.note_id)
         return True
@@ -436,8 +577,82 @@ class StickyNoteWindow(QWidget):
         self.flush()
         self.open_main_requested.emit(self.note_id)
 
+    def bookmark_area(self) -> QRect:
+        return _screen_area(self._expanded_geometry.center())
+
+    def bookmark_y(self) -> int:
+        return self._expanded_geometry.y() if self._bookmark_top is None else self._bookmark_top
+
+    def move_bookmark(self, y: int) -> None:
+        area = self.bookmark_area()
+        self.move(self.x(), max(area.top(), min(y, area.bottom() + 1 - self.height())))
+
+    def save_bookmark_position(self) -> None:
+        self._bookmark_top = self.y()
+        self.state_changed.emit()
+
+    def show_bookmark_options(self, position: QPoint) -> None:
+        menu = QMenu(self.bookmark)
+        menu.addSection("书签不透明度")
+        for value in BOOKMARK_OPACITIES:
+            action = menu.addAction(f"{value}%")
+            action.setCheckable(True)
+            action.setChecked(value == self.bookmark_opacity)
+            action.triggered.connect(lambda _checked=False, opacity=value: self.set_bookmark_opacity(opacity))
+        menu.exec(self.bookmark.mapToGlobal(position))
+        menu.deleteLater()
+
+    def set_bookmark_opacity(self, value: int) -> None:
+        if value != self.bookmark_opacity:
+            self.bookmark_opacity = value
+            if self.collapsed:
+                self.setWindowOpacity(value / 100)
+            self.state_changed.emit()
+
+    def place_bookmark(self, geometry: QRect) -> None:
+        self.setFixedSize(geometry.size())
+        self.move(geometry.topLeft())
+
+    def collapse_to_bookmark(self, edge: str | None = None, area: QRect | None = None) -> None:
+        if self.collapsed or not self.flush():
+            return
+        geometry = self.geometry()
+        if area is None:
+            area = _screen_area(geometry.center())
+        if edge is not None or self.edge is None:
+            self._bookmark_top = geometry.y()
+        self.edge = edge or self.edge or ("left" if geometry.center().x() < area.center().x() else "right")
+        self._expanded_geometry = _clamp_geometry(*geometry.getRect(), area)
+        self.collapsed = True
+        self.setWindowOpacity(self.bookmark_opacity / 100)
+        self.shell.hide()
+        self.outer.setContentsMargins(0, 0, 0, 0)
+        self.bookmark.show()
+        layout_bookmarks((self,))
+        self.state_changed.emit()
+
+    def expand_bookmark(self) -> None:
+        if not self.collapsed:
+            return
+        area = self.bookmark_area()
+        width = self._expanded_geometry.width()
+        x = area.left() + 10 if self.edge == "left" else area.right() + 1 - width - 10
+        geometry = _clamp_geometry(x, self.y(), width, self._expanded_geometry.height(), area)
+        self.collapsed = False
+        self.setWindowOpacity(1.0)
+        self.bookmark.hide()
+        self.setMaximumSize(self._expanded_maximum)
+        self.setMinimumSize(230, 190)
+        self.outer.setContentsMargins(6, 6, 6, 6)
+        self.shell.show()
+        self.setGeometry(geometry)
+        self.raise_()
+        self.activateWindow()
+        self.body_edit.setFocus()
+        self.state_changed.emit()
+
     def snapshot(self) -> dict:
-        geo = self.geometry()
+        geo = self._expanded_geometry if self.collapsed else self.geometry()
         return {
             "note_id": self.note_id,
             "x": geo.x(),
@@ -446,6 +661,10 @@ class StickyNoteWindow(QWidget):
             "h": geo.height(),
             "color": self.color,
             "pinned": self.pinned_top,
+            "edge": self.edge,
+            "collapsed": self.collapsed,
+            "bookmark_top": self._bookmark_top,
+            "bookmark_opacity": self.bookmark_opacity,
         }
 
     def dismiss(self, *, remove_from_persist: bool = True) -> None:
@@ -462,11 +681,11 @@ class StickyNoteWindow(QWidget):
 
     def resizeEvent(self, event) -> None:
         super().resizeEvent(event)
-        if self.isVisible():
+        if self.isVisible() and not self.collapsed:
             self.geo_timer.start()
 
     def mousePressEvent(self, event) -> None:
-        if event.button() == Qt.MouseButton.LeftButton and self.header.geometry().contains(
+        if not self.collapsed and event.button() == Qt.MouseButton.LeftButton and self.header.geometry().contains(
             self.shell.mapFromParent(event.position().toPoint())
         ):
             self._drag_origin = event.globalPosition().toPoint()
@@ -486,11 +705,22 @@ class StickyNoteWindow(QWidget):
 
     def mouseReleaseEvent(self, event) -> None:
         if event.button() == Qt.MouseButton.LeftButton and self._drag_origin is not None:
+            position = event.globalPosition().toPoint()
+            dragged = (position - self._drag_origin).manhattanLength() >= QApplication.startDragDistance()
             self._drag_origin = None
             self.header.setCursor(Qt.CursorShape.OpenHandCursor)
-            clamped = _clamp_geometry(self.x(), self.y(), self.width(), self.height())
-            self.move(clamped.topLeft())
-            self.state_changed.emit()
+            if dragged:
+                area = _screen_area(position)
+                geometry = self.geometry()
+                left = geometry.left() - area.left()
+                right = area.right() - geometry.right()
+                if min(left, right) <= EDGE_SNAP_DISTANCE:
+                    self.collapse_to_bookmark("left" if left <= right else "right", area)
+                if not self.collapsed:
+                    self.edge = None
+                    self._bookmark_top = None
+                    self.setGeometry(_clamp_geometry(*geometry.getRect(), area))
+                    self.state_changed.emit()
             event.accept()
             return
         super().mouseReleaseEvent(event)

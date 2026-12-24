@@ -7,7 +7,8 @@ import unittest
 from unittest.mock import patch
 import zipfile
 
-from PySide6.QtCore import QRect
+from PySide6.QtCore import QEvent, QPoint, QPointF, QRect, Qt
+from PySide6.QtGui import QMouseEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication
 
@@ -21,7 +22,7 @@ from app.modules.workspace_data import WorkspaceData
 from app.security.vault_records import VaultError, new_record_id
 from app.security.vault_store import VaultStore
 from app.ui.pet_companion import PetCompanion
-from app.ui.sticky_notes import StickyStore
+from app.ui.sticky_notes import BOOKMARK_WIDTH, StickyStore
 
 
 class NewFeaturesTests(unittest.TestCase):
@@ -125,6 +126,92 @@ class NewFeaturesTests(unittest.TestCase):
             self.assertEqual(StickyStore(paths.stickies).load(), [])
             self.assertIsNotNone(flow.workspace.note(note_id))
         finally:
+            flow.desktop.stop()
+            flow.vault.shutdown()
+            flow.stop_monitor()
+            flow.tray.hide()
+            flow.pet.dispose()
+            flow.window.hide()
+            flow.window.deleteLater()
+            flow.deleteLater()
+            QTest.qWait(1)
+
+    def test_sticky_bookmarks_dock_expand_and_restore(self):
+        paths = self._make_paths()
+        flow = DeskFlow(self.app, paths)
+        notes = flow.window.notes_page
+        try:
+            area = self.app.primaryScreen().availableGeometry()
+            geometry = QRect(area.left() + 100, area.top() + 90, 300, 265)
+            first_id = flow.workspace.create_note(title="周会事项", body="准备演示")
+            first = notes.open_sticky(first_id, geometry=geometry, focus=False)
+            self.app.processEvents()
+
+            def drag_note(sticky, destination):
+                start = sticky.mapToGlobal(QPoint(95, 20))
+                left, none = Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton
+                for event_type, position, button, buttons in (
+                    (QEvent.Type.MouseButtonPress, start, left, left),
+                    (QEvent.Type.MouseMove, destination, none, left),
+                    (QEvent.Type.MouseButtonRelease, destination, left, none),
+                ):
+                    event = QMouseEvent(event_type, QPointF(sticky.mapFromGlobal(position)),
+                                        QPointF(position), button, buttons, Qt.KeyboardModifier.NoModifier)
+                    QApplication.sendEvent(sticky, event)
+
+            drag_note(first, QPoint(area.left() + 8, area.top() + 110))
+            self.assertTrue(first.collapsed)
+            self.assertEqual(first.edge, "left")
+            self.assertEqual(first.x(), area.left())
+            self.assertEqual(first.width(), BOOKMARK_WIDTH)
+            self.app.processEvents()
+            self.assertEqual(first.bookmark.size(), first.size())
+            self.assertIn("周会事项", first.bookmark.accessibleName())
+
+            second_id = flow.workspace.create_note(title="另一个书签", body="演示")
+            second = notes.open_sticky(second_id, geometry=geometry, focus=False)
+            second.collapse_to_bookmark("left")
+            self.assertFalse(first.geometry().intersects(second.geometry()))
+            old_top = first.y()
+            start = first.bookmark.mapToGlobal(first.bookmark.rect().center())
+            end = start + QPoint(0, BOOKMARK_WIDTH * 4)
+            left, none = Qt.MouseButton.LeftButton, Qt.MouseButton.NoButton
+            for kind, position, button, buttons in (
+                (QEvent.Type.MouseButtonPress, start, left, left),
+                (QEvent.Type.MouseMove, end, none, left),
+                (QEvent.Type.MouseButtonRelease, end, left, none),
+            ):
+                event = QMouseEvent(kind, QPointF(first.bookmark.mapFromGlobal(position)), QPointF(position),
+                                    button, buttons, Qt.KeyboardModifier.NoModifier)
+                QApplication.sendEvent(first.bookmark, event)
+            self.assertTrue(first.collapsed)
+            self.assertGreater(first.y(), old_top)
+            first.set_bookmark_opacity(60)
+            self.assertAlmostEqual(first.windowOpacity(), 0.6, places=2)
+            dragged_top = first.y()
+            notes.close_floaters(persist=False)
+            notes.close_floaters(persist=False)
+            notes.restore_stickies()
+            first, second = notes.floaters[first_id], notes.floaters[second_id]
+            self.assertTrue(first.collapsed and second.collapsed)
+            self.assertFalse(first.geometry().intersects(second.geometry()))
+            self.assertEqual(first.y(), dragged_top)
+            self.assertAlmostEqual(first.windowOpacity(), 0.6, places=2)
+
+            QTest.mouseClick(first.bookmark, Qt.MouseButton.LeftButton)
+            self.assertFalse(first.collapsed)
+            self.assertEqual(first.windowOpacity(), 1.0)
+            self.assertEqual(first.size(), geometry.size())
+            self.assertEqual(first.body_edit.toPlainText(), "准备演示")
+            first.collapse_btn.click()
+            self.assertTrue(first.collapsed)
+            QTest.mouseClick(first.bookmark, Qt.MouseButton.LeftButton)
+            drag_note(first, QPoint(area.right() - 8, area.top() + 130))
+            self.assertTrue(first.collapsed)
+            self.assertEqual(first.edge, "right")
+            self.assertEqual(first.geometry().right(), area.right())
+        finally:
+            notes.close_floaters(persist=False)
             flow.desktop.stop()
             flow.vault.shutdown()
             flow.stop_monitor()

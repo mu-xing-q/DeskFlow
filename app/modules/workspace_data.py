@@ -3,6 +3,7 @@ from pathlib import Path
 import time
 
 from app.database.workspace import WorkspaceError, workspace_connection
+from app.modules.browser_targets import valid_browser_key
 
 
 def timestamp() -> int:
@@ -187,22 +188,24 @@ class WorkspaceData:
         )
 
     def save_shortcut(self, *, title, kind, target, arguments, description, tags,
-                      category_id, favorite, pinned, shortcut_id=None):
+                      category_id, favorite, pinned, shortcut_id=None, browser=""):
         title = title.strip()
         if not title:
             raise WorkspaceError("快捷入口名称不能为空。")
+        if not valid_browser_key(browser) or browser and kind != "website":
+            raise WorkspaceError("请选择受支持的浏览器。")
         values = (title, kind, target.strip(), arguments, description.strip(), normalize_tags(tags),
-                  category_id, favorite, pinned)
+                  category_id, favorite, pinned, browser)
         if shortcut_id is None:
             return self._write(
                 """INSERT INTO shortcuts(title,kind,target,arguments,description,tags,category_id,favorite,pinned,
-                   position,created_at) VALUES (?,?,?,?,?,?,?,?,?,
+                   browser,position,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,
                    (SELECT coalesce(max(position),0)+1 FROM shortcuts),?)""",
                 (*values, timestamp()),
             )
         self._write(
             """UPDATE shortcuts SET title=?,kind=?,target=?,arguments=?,description=?,tags=?,category_id=?,
-               favorite=?,pinned=? WHERE id=?""",
+               favorite=?,pinned=?,browser=? WHERE id=?""",
             (*values, shortcut_id),
         )
         return shortcut_id

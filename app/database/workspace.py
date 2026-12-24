@@ -3,7 +3,7 @@ from pathlib import Path
 import sqlite3
 
 
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
 DEFAULT_CATEGORIES = {
     "notes": ("工作事项", "个人生活", "临时记录", "灵感收集"),
     "launcher": ("AI 工具", "工作平台", "开发工具", "设计工具", "学习资源", "常用文件"),
@@ -37,6 +37,9 @@ def initialize_workspace(path: Path) -> None:
             _apply_initial_migration(connection)
         if version < 2:
             _apply_records_migration(connection)
+        if version < 3:
+            connection.execute("ALTER TABLE shortcuts ADD COLUMN browser TEXT NOT NULL DEFAULT ''")
+            connection.execute("PRAGMA user_version = 3")
         results = [tuple(row) for row in connection.execute("PRAGMA quick_check")]
         if results != [("ok",)] or connection.execute("PRAGMA foreign_key_check").fetchone():
             raise WorkspaceError("本地数据库未通过完整性检查。")

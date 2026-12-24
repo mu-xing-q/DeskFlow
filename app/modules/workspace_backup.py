@@ -8,6 +8,7 @@ from tempfile import NamedTemporaryFile
 from uuid import uuid4
 
 from app.database.workspace import WorkspaceError, workspace_connection
+from app.modules.browser_targets import valid_browser_key
 
 
 FORMAT = "deskflow.workspace"
@@ -18,9 +19,9 @@ COLUMNS = {
               "created_at", "updated_at", "deleted_at"),
     "tasks": ("id", "title", "priority", "due_at", "remind_at", "reminded_at", "completed_at", "created_at"),
     "shortcuts": ("id", "title", "kind", "target", "arguments", "description", "tags", "category_id",
-                  "favorite", "pinned", "position", "created_at", "last_used_at"),
+                  "favorite", "pinned", "position", "created_at", "last_used_at", "browser"),
 }
-TEXT = {"module", "name", "title", "body", "tags", "kind", "target", "arguments", "description"}
+TEXT = {"module", "name", "title", "body", "tags", "kind", "target", "arguments", "description", "browser"}
 NULLABLE = {"category_id", "deleted_at", "due_at", "remind_at", "reminded_at", "completed_at", "last_used_at"}
 
 
@@ -35,7 +36,7 @@ def _read_rows(connection):
 
 
 def _write_bundle(path: Path, rows):
-    data = _encode({"format": FORMAT, "version": 1, "sha256": sha256(_encode(rows)).hexdigest(), "tables": rows})
+    data = _encode({"format": FORMAT, "version": 2, "sha256": sha256(_encode(rows)).hexdigest(), "tables": rows})
     if len(data) > MAX_BYTES:
         raise WorkspaceError("普通工作区备份超过 64 MiB。")
     temporary = None
@@ -58,28 +59,32 @@ def _load_bundle(path: Path):
         if len(data) > MAX_BYTES:
             raise WorkspaceError("备份文件超过 64 MiB。")
         envelope = json.loads(data)
-        if not isinstance(envelope, dict) or envelope.get("format") != FORMAT or envelope.get("version") != 1:
+        if not isinstance(envelope, dict) or envelope.get("format") != FORMAT or envelope.get("version") not in (1, 2):
             raise WorkspaceError("请选择 DeskFlow 普通工作区备份。")
         rows, digest = envelope.get("tables"), envelope.get("sha256")
         if not isinstance(digest, str) or not compare_digest(digest, sha256(_encode(rows)).hexdigest()):
             raise WorkspaceError("备份校验失败。")
-        _validate(rows)
+        _validate(rows, envelope["version"])
         return rows
     except (ValueError, TypeError, RecursionError, OverflowError) as error:
         raise WorkspaceError("无法读取备份，文件格式或内容无效。") from error
 
 
-def _validate(rows):
+def _validate(rows, version):
     if not isinstance(rows, dict) or rows.keys() != COLUMNS.keys():
         raise WorkspaceError("备份缺少工作区数据表。")
     categories = {}
     for table, columns in COLUMNS.items():
+        legacy_shortcuts = table == "shortcuts" and version == 1
+        expected = set(columns) - {"browser"} if legacy_shortcuts else set(columns)
         seen = set()
         if not isinstance(rows[table], list):
             raise WorkspaceError("备份中的记录格式无效。")
         for row in rows[table]:
-            if not isinstance(row, dict) or row.keys() != set(columns):
+            if not isinstance(row, dict) or row.keys() != expected:
                 raise WorkspaceError("备份中的字段无效。")
+            if legacy_shortcuts:
+                row["browser"] = ""
             for key, value in row.items():
                 if key in TEXT:
                     valid = isinstance(value, str)
@@ -90,6 +95,9 @@ def _validate(rows):
                     valid = type(value) is int and 0 <= value <= limit
                 if not valid:
                     raise WorkspaceError("备份中的字段类型或数值无效。")
+            if table == "shortcuts":
+                if not valid_browser_key(row["browser"]) or row["browser"] and row["kind"] != "website":
+                    raise WorkspaceError("备份中的浏览器选项无效。")
             if row["id"] <= 0 or row["id"] in seen:
                 raise WorkspaceError("备份中存在无效或重复的记录编号。")
             seen.add(row["id"])

@@ -4,6 +4,7 @@ import secrets
 import string
 from uuid import uuid4
 
+from app.modules.browser_targets import valid_browser_key
 
 class VaultError(Exception):
     """A fixed, user-facing error that never includes private data."""
@@ -109,7 +110,7 @@ def validate_state(state):
     for key, row in records.items():
         if (
             not _is_id(key) or not isinstance(row, dict)
-            or row.keys() != {"title", "kind", "fields", "category", "tags", "favorite", "pinned", "notified"}
+            or row.keys() - {"browser"} != {"title", "kind", "fields", "category", "tags", "favorite", "pinned", "notified"}
             or not _is_text(row["title"], 200) or not row["title"].strip()
             or not _is_text(row["kind"], 32) or row["kind"] not in known
             or not _is_text(row["category"], 100) or not isinstance(row["tags"], list)
@@ -119,6 +120,9 @@ def validate_state(state):
             or not isinstance(row["fields"], dict) or not row["fields"].keys() <= field_keys[row["kind"]]
             or any(not _is_text(value, 65_536) for value in row["fields"].values())
         ):
+            raise error
+        browser = row.get("browser", "")
+        if not valid_browser_key(browser) or browser and "url" not in field_keys[row["kind"]]:
             raise error
     return state
 

@@ -1,4 +1,5 @@
 from datetime import datetime
+from hashlib import sha256
 import json
 from pathlib import Path
 import sqlite3
@@ -10,7 +11,7 @@ from app.database.workspace import (
     SCHEMA_VERSION, WorkspaceError, _apply_initial_migration, initialize_workspace, workspace_connection,
 )
 from app.modules.shortcut_targets import validate_target
-from app.modules.workspace_backup import transfer
+from app.modules.workspace_backup import _encode, transfer
 from app.modules.workspace_data import WorkspaceData
 
 
@@ -29,10 +30,10 @@ class WorkspaceStageThreeTests(unittest.TestCase):
         initialize_workspace(self.path)
         self.data = WorkspaceData(self.path)
 
-    def add_shortcut(self, title, address, category=None):
+    def add_shortcut(self, title, address, category=None, browser=""):
         return self.data.save_shortcut(
             title=title, kind="website", target=address, arguments="", description="用途",
-            tags=" 示例,收藏 ", category_id=category, favorite=True, pinned=False,
+            tags=" 示例,收藏 ", category_id=category, favorite=True, pinned=False, browser=browser,
         )
 
     def test_migration_preserves_custom_categories_and_note_trash(self):
@@ -99,7 +100,7 @@ class WorkspaceStageThreeTests(unittest.TestCase):
         title = "备份中备忘录"
         self.data.create_note(title=title)
         self.data.save_task(title="测试待办")
-        self.add_shortcut("示例", "https://example.com", self.data.categories("launcher")[0]["id"])
+        self.add_shortcut("示例", "https://example.com", self.data.categories("launcher")[0]["id"], "firefox")
         backup = self.backups / "workspace.json"
         transfer(self.path, self.backups, "export", backup)
         encoded = json.loads(backup.read_text(encoding="utf-8"))
@@ -116,8 +117,17 @@ class WorkspaceStageThreeTests(unittest.TestCase):
         self.assertEqual([row["title"] for row in self.data.notes()], [title])
         self.assertEqual(self.data.tasks()[0]["title"], "测试待办")
         self.assertEqual(self.data.shortcuts()[0]["category"], "AI 工具")
+        self.assertEqual(self.data.shortcuts()[0]["browser"], "firefox")
         recovered = [json.loads(item.read_text(encoding="utf-8")) for item in self.backups.glob("操作前-*.json")]
         self.assertTrue(any(any(row["title"] == "后来增加" for row in item["tables"]["notes"]) for item in recovered))
+        legacy = self.backups / "legacy.json"
+        old = json.loads(backup.read_text(encoding="utf-8"))
+        old["version"] = 1
+        del old["tables"]["shortcuts"][0]["browser"]
+        old["sha256"] = sha256(_encode(old["tables"])).hexdigest()
+        legacy.write_bytes(_encode(old))
+        transfer(self.path, self.backups, "restore", legacy)
+        self.assertEqual(self.data.shortcuts()[0]["browser"], "")
 
     def test_migration_rolls_back_if_schema_conflicts(self):
         path = self.path.parent / "conflict.db"

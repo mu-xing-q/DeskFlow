@@ -1,13 +1,17 @@
 import sqlite3
+import sys
+from pathlib import Path
 
-from PySide6.QtCore import Qt
-from PySide6.QtGui import QTextDocument
+from PySide6.QtCore import Qt, QUrl
+from PySide6.QtGui import QDesktopServices, QTextDocument
 from PySide6.QtWidgets import (
-    QDialog, QHBoxLayout, QInputDialog, QListWidget, QListWidgetItem,
+    QDialog, QFileDialog, QHBoxLayout, QInputDialog, QListWidget, QListWidgetItem,
     QMessageBox, QTextBrowser, QVBoxLayout,
 )
 
 from app.database.workspace import WorkspaceError
+from app.modules.browser_targets import browser_options, open_in_browser, register_browser
+from app.modules.shortcut_targets import validate_target
 from app.ui.components import ComboBox, button, label
 
 
@@ -46,6 +50,52 @@ def choice(entries, parent=None):
     for title, value in entries:
         control.addItem(title, value)
     return control
+
+
+class BrowserChoice(ComboBox):
+    PICK = "pick-browser-file"
+
+    def __init__(self, selected="", parent=None, *, config: Path | None = None):
+        super().__init__(parent)
+        self.config = config
+        self.selected = selected
+        self._reload()
+        self.activated.connect(self._activated)
+
+    def _reload(self):
+        self.clear()
+        for name, key in browser_options(self.config, self.selected):
+            self.addItem(name, key)
+        if self.config is not None and sys.platform == "win32":
+            self.addItem("选择本机浏览器…", self.PICK)
+        self.setCurrentIndex(max(0, self.findData(self.selected)))
+
+    def _activated(self, index):
+        key = self.itemData(index)
+        if key != self.PICK:
+            self.selected = key
+            return
+        self.setCurrentIndex(max(0, self.findData(self.selected)))
+        selected, _ = QFileDialog.getOpenFileName(
+            self, "选择本机浏览器程序", "", "浏览器程序 (*.exe)",
+        )
+        if not selected:
+            return
+        try:
+            self.selected = register_browser(self.config, Path(selected))
+        except WorkspaceError as error:
+            QMessageBox.warning(self, "无法添加浏览器", str(error))
+        except OSError:
+            QMessageBox.warning(self, "无法添加浏览器", "无法保存本机浏览器，请检查文件和应用目录权限。")
+        self._reload()
+
+
+def open_website(value: str, browser: str = "", config: Path | None = None) -> None:
+    target = validate_target("website", value)
+    if browser:
+        open_in_browser(browser, target, config)
+    elif not QDesktopServices.openUrl(QUrl(target)):
+        raise WorkspaceError("无法打开网址。")
 
 
 def set_categories(control, rows, first):

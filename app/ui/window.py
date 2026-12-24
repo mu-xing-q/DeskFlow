@@ -8,6 +8,7 @@ from PySide6.QtWidgets import (
     QSizePolicy, QStackedWidget, QSystemTrayIcon, QVBoxLayout, QWidget,
 )
 
+from app.core.paths import AppPaths
 from app.core.settings import PAGES, SKIN_OPTIONS, Settings
 from app.modules.snippets import SnippetStore
 from app.modules.workspace_data import WorkspaceData
@@ -128,7 +129,7 @@ class MainWindow(QMainWindow):
         self.notes_page = NotesPage(workspace, self.stack)
         self.tasks_page = TasksPage(workspace, self.stack)
         self.snippets_page = SnippetsPage(SnippetStore(data_root / "data" / "snippets.json"), self.stack)
-        self.launcher_page = LauncherPage(workspace, self.stack)
+        self.launcher_page = LauncherPage(workspace, self.stack, browser_config=AppPaths(data_root).browsers)
         self.vault_page = VaultPage(self.stack)
         self.notes_page.todos_requested.connect(lambda: self.navigate("tasks"))
         self.pages = {

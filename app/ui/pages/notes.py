@@ -12,7 +12,9 @@ from PySide6.QtWidgets import (
 from app.modules.workspace_data import display_time
 from app.ui.components import SegmentedBar, button, card, divider, label
 from app.ui.delegates import META_ROLE, NoteCardDelegate
-from app.ui.sticky_notes import DEFAULT_COLOR, STICKY_PALETTES, StickyNoteWindow, StickyStore
+from app.ui.sticky_notes import (
+    DEFAULT_COLOR, STICKY_PALETTES, StickyNoteWindow, StickyStore, layout_bookmarks,
+)
 from app.ui.theme import LIGHT, markdown_css
 from app.ui.workspace_widgets import (
     Categories, FAILED, ITEM_ID, MarkdownView, choice, confirm, perform, row_item, set_categories,
@@ -46,6 +48,11 @@ class NotesPage(QWidget):
         self.floaters: dict[int, StickyNoteWindow] = {}
         self._sticky_store: StickyStore | None = None
         self._suppress_auto_open = False
+        app = QApplication.instance()
+        app.screenAdded.connect(self._watch_sticky_screen)
+        app.screenRemoved.connect(self._reflow_stickies)
+        for screen in app.screens():
+            self._watch_sticky_screen(screen)
 
         body = QVBoxLayout(self)
         body.setContentsMargins(0, 0, 0, 0)
@@ -482,6 +489,17 @@ class NotesPage(QWidget):
             return
         self._sticky_store.save([win.snapshot() for win in self.floaters.values()])
 
+    def _watch_sticky_screen(self, screen) -> None:
+        screen.availableGeometryChanged.connect(self._reflow_stickies)
+        self._reflow_stickies()
+
+    def _reflow_stickies(self, *_args) -> None:
+        layout_bookmarks(self.floaters.values())
+
+    def _on_sticky_layout_changed(self) -> None:
+        self._reflow_stickies()
+        self._persist_stickies()
+
     def _default_sticky_color(self) -> str:
         # 随当前皮肤挑选和谐的默认纸色
         palette_order = list(STICKY_PALETTES)
@@ -504,7 +522,7 @@ class NotesPage(QWidget):
     def _on_sticky_dismissed(self, identifier: int, remove_from_persist: bool) -> None:
         self.floaters.pop(identifier, None)
         if remove_from_persist:
-            self._persist_stickies()
+            self._on_sticky_layout_changed()
 
     def open_sticky(
         self,
@@ -513,6 +531,10 @@ class NotesPage(QWidget):
         color: str | None = None,
         pinned: bool = True,
         geometry: QRect | None = None,
+        edge: str | None = None,
+        collapsed: bool = False,
+        bookmark_top: int | None = None,
+        bookmark_opacity: int = 100,
         anchor: QPoint | None = None,
         focus: bool = True,
         persist: bool = True,
@@ -520,6 +542,8 @@ class NotesPage(QWidget):
         if identifier in self.floaters:
             existing = self.floaters[identifier]
             existing.reload_from_repo()
+            if focus:
+                existing.expand_bookmark()
             existing.show()
             existing.raise_()
             if focus:
@@ -544,15 +568,20 @@ class NotesPage(QWidget):
             color=color or self._default_sticky_color(),
             pinned=pinned,
             geometry=geometry,
+            edge=edge,
+            collapsed=collapsed,
+            bookmark_top=bookmark_top,
+            bookmark_opacity=bookmark_opacity,
         )
         sticky.saved.connect(self._on_sticky_saved)
-        sticky.state_changed.connect(self._persist_stickies)
+        sticky.state_changed.connect(self._on_sticky_layout_changed)
         sticky.open_main_requested.connect(self.sticky_open_main.emit)
         sticky.new_sticky_requested.connect(lambda pos: self.create_sticky(anchor=pos))
         sticky.dismissed.connect(self._on_sticky_dismissed)
         self.floaters[identifier] = sticky
         sticky.show()
         sticky.raise_()
+        self._reflow_stickies()
         if focus:
             sticky.activateWindow()
             sticky.body_edit.setFocus()
@@ -587,6 +616,10 @@ class NotesPage(QWidget):
                 color=item["color"],
                 pinned=item["pinned"],
                 geometry=geo,
+                edge=item["edge"],
+                collapsed=item["collapsed"],
+                bookmark_top=item["bookmark_top"],
+                bookmark_opacity=item["bookmark_opacity"],
                 focus=False,
                 persist=False,
             ) is not None:
@@ -605,7 +638,7 @@ class NotesPage(QWidget):
 
     def close_floaters(self, *, persist: bool = False, save_layout: bool = True):
         """关闭全部桌面便利贴。退出软件时保留布局供下次恢复；整包恢复前传 save_layout=False 避免覆盖新文件。"""
-        if not persist and save_layout:
+        if not persist and save_layout and self.floaters:
             self._persist_stickies()
         for sticky in list(self.floaters.values()):
             sticky.dismiss(remove_from_persist=persist)

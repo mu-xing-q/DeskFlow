@@ -3,7 +3,7 @@ import plistlib
 import sys
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 if sys.platform == "win32":
     import win32gui
@@ -14,7 +14,8 @@ from app.core.autostart import set_autostart
 from app.core.hotkeys import ACTION_IDS, HotkeyError, WindowsHotkeys, parse_shortcut
 from app.core.instance import InstanceGate
 from app.core.paths import AppPaths
-from app.database.workspace import initialize_workspace
+from app.database.workspace import WorkspaceError, initialize_workspace
+from app.modules.browser_targets import BROWSERS, LocalBrowser, browser_options, open_in_browser, register_browser
 from app.modules.cross_search import Match, process_matches, ranked, title_score, workspace_matches
 from app.modules.workspace_data import WorkspaceData
 
@@ -24,6 +25,59 @@ class DesktopServiceTests(unittest.TestCase):
     def setUpClass(cls):
         cls.app = QApplication.instance() or QApplication([])
         cls.app.setQuitOnLastWindowClosed(False)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows Chrome shortcuts")
+    def test_browser_picker_hides_unavailable_browsers_and_keeps_legacy_profile(self):
+        temporary = TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        root = Path(temporary.name)
+        config = root / "browsers.json"
+        legacy = LocalBrowser("Chrome 43 example", root / "chrome.exe", root / "legacy profile")
+        standard = root / "stable" / "chrome.exe"
+        def locate(browser):
+            return standard if browser == BROWSERS["chrome"] else None
+        with patch("app.modules.browser_targets._browser_path", side_effect=locate), \
+                patch("app.modules.browser_targets._desktop_chrome", return_value=(legacy,)), \
+                patch("app.modules.browser_targets.subprocess.Popen") as launch:
+            self.assertEqual(browser_options(config), (("系统默认浏览器", ""), ("Google Chrome", "chrome"),
+                                                       (legacy.name, legacy.key)))
+            self.assertIn(("Mozilla Firefox（未找到）", "firefox"), browser_options(config, "firefox"))
+            open_in_browser(legacy.key, "https://example.com", config)
+            launch.assert_called_once_with([str(legacy.path), f"--user-data-dir={legacy.profile}",
+                                            "--no-first-run", "https://example.com"], cwd=root)
+        legacy.path.touch()
+        with patch("app.modules.browser_targets._browser_path", return_value=None), \
+                patch("app.modules.browser_targets._desktop_chrome", return_value=()), \
+                patch("app.modules.browser_targets.subprocess.Popen") as launch:
+            key = register_browser(config, legacy.path)
+            self.assertNotEqual(key, legacy.key)
+            self.assertIn(key, dict(browser_options(config)).values())
+            open_in_browser(key, "https://example.com", config)
+            self.assertTrue(launch.call_args.args[0][1].startswith("--user-data-dir="))
+            with self.assertRaises(WorkspaceError):
+                register_browser(config, root / "notepad.exe")
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows Chrome shortcuts")
+    def test_browser_picker_survives_missing_shortcut_dependency(self):
+        with TemporaryDirectory() as directory:
+            desktop = Path(directory)
+            (desktop / "Chrome 43.lnk").touch()
+            (desktop / "Chrome 44.lnk").touch()
+            executable = desktop / "chrome.exe"
+            executable.touch()
+            broken_link = Mock()
+            broken_link.GetPath.side_effect = ModuleNotFoundError(name="win32timezone")
+            working_link = Mock()
+            working_link.GetPath.return_value = (str(executable), None)
+            working_link.GetArguments.return_value = ""
+            working_browser = LocalBrowser("Chrome 44", executable)
+
+            with patch("win32com.shell.shell.SHGetFolderPath", return_value=directory), \
+                    patch("pythoncom.CoCreateInstance", side_effect=(broken_link, working_link)), \
+                    patch("app.modules.browser_targets._browser_path", return_value=None):
+                self.assertEqual(browser_options(desktop / "browsers.json"), (
+                    ("系统默认浏览器", ""), (working_browser.name, working_browser.key),
+                ))
 
     def test_single_instance_wakes_primary_and_releases_lock(self):
         temp = TemporaryDirectory()
